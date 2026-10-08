@@ -590,7 +590,21 @@ add_optimized_executable(bench_integrators src/apps/bench_integrators.cpp)
 # methods (euler/rk2/rk4/ssprk53/dopri5). No-op when built without CUDA.
 add_optimized_executable(test_mixed_gpu_cpu_equivalence src/apps/test_mixed_gpu_cpu_equivalence.cpp)
 
+# Lattice-geometry and known-limit tests (tests/): every unit-cell builder's
+# bonds against the geometric neighbour shells, and the classical nearest-
+# neighbour pyrochlore spin-ice ground state.
+set(CLASSICAL_SPIN_GEOMETRY_TESTS
+    test_unitcell_geometry
+)
+foreach(t IN LISTS CLASSICAL_SPIN_GEOMETRY_TESTS)
+    add_optimized_executable(${t} tests/${t}.cpp)
+endforeach()
+
 if(BUILD_TESTING)
+    foreach(t IN LISTS CLASSICAL_SPIN_GEOMETRY_TESTS)
+        add_test(NAME ${t} COMMAND ${t})
+        set_tests_properties(${t} PROPERTIES TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=2")
+    endforeach()
     add_test(NAME e1_phonon_regressions COMMAND test_e1_phonon_regressions)
     add_test(NAME mixed_trilinear_regressions COMMAND test_mixed_trilinear_regressions)
     add_test(NAME global_frame_equivalence COMMAND test_global_frame_equivalence)
