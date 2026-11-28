@@ -8,7 +8,21 @@
 #include <ctime>
 #include <sstream>
 #include <iomanip>
+#include <cmath>
+#include <limits>
 #include "classical_spin/core/simple_linear_alg.h"
+#include "classical_spin/dynamics/time_grid.h"
+
+/**
+ * Number of delays of a 2DCS scan tau_start, tau_start + tau_step, ... up to
+ * tau_end: the round-off tolerant count of dynamics::delay_grid (0 -> 0.3 in
+ * steps of 0.1 is four delays; truncating the ratio gave three).
+ */
+inline int hdf5_delay_count(double tau_start, double tau_end, double tau_step) {
+    const double span = std::abs(tau_end - tau_start);
+    if (span == 0.0) return 1;
+    return static_cast<int>(classical_spin::dynamics::whole_steps(span, std::abs(tau_step))) + 1;
+}
 
 /**
  * Helper function to create HDF5 file with proper serial access properties.
@@ -46,9 +60,13 @@ inline H5::H5File create_hdf5_file_serial(const std::string& filename) {
         throw H5::FileIException("create_hdf5_file_serial", "Failed to create HDF5 file: " + filename);
     }
     
-    // Wrap the C file handle in C++ H5File object
-    // The H5File constructor takes ownership of the file_id
-    return H5::H5File(file_id);
+    // Wrap the C file handle in a C++ H5File object. H5File(hid_t) takes an
+    // ADDITIONAL reference to the id, so drop ours: otherwise close() leaves
+    // the file open (and flock-ed) until the process exits, and another
+    // process (e.g. the next MPI rank, or a reader) cannot open it.
+    H5::H5File file(file_id);
+    H5Idec_ref(file_id);
+    return file;
 }
 
 /**
@@ -94,7 +112,7 @@ public:
                  size_t save_interval,
                  float spin_length = 1.0,
                  const std::vector<Eigen::Vector3d>* positions = nullptr,
-                 size_t reserve_steps = 1000)
+                 [[maybe_unused]] size_t reserve_steps = 1000)
         : filename_(filename),
           lattice_size_(lattice_size),
           spin_dim_(spin_dim),
@@ -453,7 +471,7 @@ public:
                       float spin_length_SU3 = 1.0,
                       const std::vector<Eigen::Vector3d>* positions_SU2 = nullptr,
                       const std::vector<Eigen::Vector3d>* positions_SU3 = nullptr,
-                      size_t reserve_steps = 1000)
+                      [[maybe_unused]] size_t reserve_steps = 1000)
         : filename_(filename),
           lattice_size_SU2_(lattice_size_SU2), spin_dim_SU2_(spin_dim_SU2),
           lattice_size_SU3_(lattice_size_SU3), spin_dim_SU3_(spin_dim_SU3),
@@ -766,8 +784,9 @@ public:
                       Temp_start, Temp_end, n_anneal, T_zero_quench, quench_sweeps,
                       pulse_field_direction, site_positions);
         
-        // Compute and store tau values
-        int n_tau = static_cast<int>(std::abs((tau_end - tau_start) / tau_step)) + 1;
+        // Compute and store tau values (round-off tolerant count: 0 -> 0.3 in
+        // steps of 0.1 is four delays; matches dynamics::delay_grid).
+        int n_tau = hdf5_delay_count(tau_start, tau_end, tau_step);
         std::vector<double> tau_vals(n_tau);
         for (int i = 0; i < n_tau; ++i) {
             tau_vals[i] = tau_start + i * tau_step;
@@ -899,8 +918,7 @@ private:
         write_double_attr(metadata_group_, "tau_start", tau_start);
         write_double_attr(metadata_group_, "tau_end", tau_end);
         write_double_attr(metadata_group_, "tau_step", tau_step);
-        int n_tau = static_cast<int>(std::abs((tau_end - tau_start) / tau_step)) + 1;
-        write_int_attr(metadata_group_, "tau_steps", n_tau);
+        write_int_attr(metadata_group_, "tau_steps", hdf5_delay_count(tau_start, tau_end, tau_step));
         
         // Ground state
         write_double_attr(metadata_group_, "ground_state_energy", ground_state_energy);
@@ -1056,14 +1074,12 @@ public:
                       save_spin_trajectories,
                       pulse_field_SU2, pulse_field_SU3, positions_SU2, positions_SU3);
         
-        // Compute and store tau values
-        int n_tau = static_cast<int>(std::abs((tau_end - tau_start) / tau_step)) + 1;
-        std::vector<double> tau_vals(n_tau);
-        for (int i = 0; i < n_tau; ++i) {
-            tau_vals[i] = tau_start + i * tau_step;
-        }
+        // Delay values: the same grid as the drivers (round-off tolerant
+        // count, tau_end included), see dynamics/time_grid.h.
+        const std::vector<double> tau_vals =
+            classical_spin::dynamics::delay_grid(tau_start, tau_end, tau_step, "HDF5MixedPumpProbeWriter delays");
         
-        hsize_t tau_dims[1] = {static_cast<hsize_t>(n_tau)};
+        hsize_t tau_dims[1] = {static_cast<hsize_t>(tau_vals.size())};
         H5::DataSpace tau_space(1, tau_dims);
         H5::DataSet tau_dataset = tau_scan_group_.createDataSet(
             "tau_values", H5::PredType::NATIVE_DOUBLE, tau_space);
@@ -1126,6 +1142,12 @@ public:
             "tau_value", H5::PredType::NATIVE_DOUBLE, attr_space);
         tau_attr.write(H5::PredType::NATIVE_DOUBLE, &tau_value);
         
+        // M1 and M01 must live on the same time grid; writing M01 with M1's
+        // length used to read past the end of a shorter M01.
+        if (M1_trajectory.size() != M01_trajectory.size()) {
+            throw std::runtime_error("HDF5MixedPumpProbeWriter: M1 has " + std::to_string(M1_trajectory.size()) +
+                                     " samples but M01 has " + std::to_string(M01_trajectory.size()));
+        }
         size_t n_times = M1_trajectory.size();
         
         // Write M1 trajectories (SU2 and SU3)
@@ -1228,8 +1250,7 @@ private:
         write_double_attr(metadata_group_, "tau_start", tau_start);
         write_double_attr(metadata_group_, "tau_end", tau_end);
         write_double_attr(metadata_group_, "tau_step", tau_step);
-        int n_tau = static_cast<int>(std::abs((tau_end - tau_start) / tau_step)) + 1;
-        write_int_attr(metadata_group_, "tau_steps", n_tau);
+        write_int_attr(metadata_group_, "tau_steps", hdf5_delay_count(tau_start, tau_end, tau_step));
         
         // Ground state
         write_double_attr(metadata_group_, "ground_state_energy", ground_state_energy);
@@ -1291,7 +1312,11 @@ private:
                                   const std::vector<double>* flat_state, size_t n_times) {
         if (flat_state == nullptr || flat_state->empty() || n_times == 0) return;
         const size_t state_dim = flat_state->size() / n_times;
-        if (state_dim == 0 || state_dim * n_times != flat_state->size()) return;
+        if (state_dim == 0 || state_dim * n_times != flat_state->size()) {
+            throw std::runtime_error("HDF5MixedPumpProbeWriter: spin-state buffer '" + name + "' has " +
+                                     std::to_string(flat_state->size()) + " values, not a multiple of " +
+                                     std::to_string(n_times) + " samples");
+        }
 
         hsize_t dims[2] = {n_times, state_dim};
         hsize_t chunk[2] = {std::min((hsize_t)128, dims[0]), dims[1]};
@@ -1396,7 +1421,7 @@ public:
                      size_t save_interval,
                      float spin_length = 1.0,
                      const std::vector<Eigen::Vector3d>* positions = nullptr,
-                     size_t reserve_steps = 1000)
+                     [[maybe_unused]] size_t reserve_steps = 1000)
         : filename_(filename),
           lattice_size_(lattice_size),
           current_step_(0)
@@ -1823,7 +1848,7 @@ public:
                  size_t lattice_size,
                  size_t spin_dim,
                  size_t n_sublattices,
-                 size_t n_samples,
+                 [[maybe_unused]] size_t n_samples,
                  size_t n_anneal,
                  size_t n_measure,
                  size_t probe_rate,
@@ -2058,7 +2083,7 @@ public:
                       size_t spin_dim_SU3,
                       size_t n_sublattices_SU2,
                       size_t n_sublattices_SU3,
-                      size_t n_samples,
+                      [[maybe_unused]] size_t n_samples,
                       size_t n_anneal,
                       size_t n_measure,
                       size_t probe_rate,

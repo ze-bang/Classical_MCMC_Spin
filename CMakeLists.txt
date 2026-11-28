@@ -8,8 +8,23 @@ else()
     project(ClassicalSpin_Cpp LANGUAGES CXX)
 endif()
 
-option(CLASSICAL_SPIN_ENABLE_WARNINGS "Enable recommended warning flags" ON)
+# Build options
+#   CLASSICAL_SPIN_NATIVE    Release flags tuned for the build host (-march=native
+#                            -mtune=native, LTO, fast FP contraction). OFF: portable
+#                            -O3 only (binaries run on any x86-64; CI uses OFF).
+#   CLASSICAL_SPIN_SANITIZE  AddressSanitizer + UndefinedBehaviorSanitizer on every
+#                            C++ target (use with CMAKE_BUILD_TYPE=Debug).
+#   CLASSICAL_SPIN_WARNINGS  -Wall -Wextra on the project's own code (dependencies
+#                            are SYSTEM includes), no blanket -Wno-* suppression.
+option(CLASSICAL_SPIN_NATIVE "Tune Release builds for the build host (-march=native)" ON)
+option(CLASSICAL_SPIN_SANITIZE "Build with -fsanitize=address,undefined" OFF)
+option(CLASSICAL_SPIN_WARNINGS "Compile project code with -Wall -Wextra" ON)
 option(CLASSICAL_SPIN_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
+# Deprecated alias: -DCLASSICAL_SPIN_ENABLE_WARNINGS=OFF still turns warnings off.
+if(DEFINED CLASSICAL_SPIN_ENABLE_WARNINGS AND NOT CLASSICAL_SPIN_ENABLE_WARNINGS)
+    message(DEPRECATION "CLASSICAL_SPIN_ENABLE_WARNINGS is deprecated; use CLASSICAL_SPIN_WARNINGS")
+    set(CLASSICAL_SPIN_WARNINGS OFF)
+endif()
 
 # ============================================================================
 # PROJECT CONFIGURATION
@@ -171,58 +186,50 @@ if(NOT HDF5_FOUND)
     )
 endif()
 
+# HDF5 through imported targets (they carry include directories as SYSTEM and
+# the definitions); the variables of the manual fallback are wrapped in an
+# INTERFACE target of the same shape.
+if(TARGET hdf5::hdf5_cpp AND TARGET hdf5::hdf5)
+    set(CLASSICAL_SPIN_HDF5_TARGETS hdf5::hdf5_cpp hdf5::hdf5)
+else()
+    add_library(classical_spin_hdf5 INTERFACE)
+    target_include_directories(classical_spin_hdf5 SYSTEM INTERFACE ${HDF5_INCLUDE_DIRS})
+    target_link_libraries(classical_spin_hdf5 INTERFACE ${HDF5_CXX_LIBRARIES})
+    if(HDF5_DEFINITIONS)
+        target_compile_definitions(classical_spin_hdf5 INTERFACE ${HDF5_DEFINITIONS})
+    endif()
+    set(CLASSICAL_SPIN_HDF5_TARGETS classical_spin_hdf5)
+endif()
+
+# Boost is header-only here (odeint, uBLAS): link the imported headers target
+# so a Boost outside the default include path (-DBoost_ROOT=...) works.
+if(TARGET Boost::headers)
+    set(CLASSICAL_SPIN_BOOST_TARGETS Boost::headers)
+elseif(TARGET Boost::boost)
+    set(CLASSICAL_SPIN_BOOST_TARGETS Boost::boost)
+else()
+    set(CLASSICAL_SPIN_BOOST_TARGETS "")
+endif()
+
 # ============================================================================
 # COMPILER FLAGS
 # ============================================================================
 
-# Compiler warnings configuration
+# Compiler warnings configuration. Dependencies (Eigen, Boost, HDF5, MPI) come
+# in through imported targets, i.e. as SYSTEM include directories, so these
+# flags only report on the project's own code.
 set(CLASSICAL_SPIN_CXX_WARNING_FLAGS "")
 set(CLASSICAL_SPIN_CUDA_WARNING_FLAGS "")
 
-if(CLASSICAL_SPIN_ENABLE_WARNINGS)
+if(CLASSICAL_SPIN_WARNINGS)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
-        list(APPEND CLASSICAL_SPIN_CXX_WARNING_FLAGS
-            -Wall
-            -Wextra
-            -Wformat=2
-            -Wnon-virtual-dtor
-            # Suppress noisy warnings common in scientific computing code:
-            -Wno-sign-compare          # size_t vs int comparisons (very common with Eigen)
-            -Wno-sign-conversion       # signed/unsigned conversions
-            -Wno-conversion            # narrowing conversions (common with Eigen Index types)
-            -Wno-shadow                # constructor parameters shadowing members (common pattern)
-            -Wno-old-style-cast        # C-style casts (from external headers like HDF5)
-            -Wno-deprecated-copy       # deprecated implicit copy operators (HDF5 library issue)
-            -Wno-float-conversion      # float/double conversions
-            -Wno-unused-parameter      # unused parameters in callbacks/interfaces
-            -Wno-pedantic              # strict ISO compliance (e.g., __int128)
-            -Wno-reorder               # member initialization order
-            -Wno-unused-variable       # unused variables (reserved for future use)
-            -Wno-stringop-overread     # false positive in AVX intrinsics (GCC bug)
-            -Wno-stringop-overflow     # false positive in AVX intrinsics (GCC bug)
-        )
+        list(APPEND CLASSICAL_SPIN_CXX_WARNING_FLAGS -Wall -Wextra -Wformat=2 -Wnon-virtual-dtor)
     elseif(MSVC)
         list(APPEND CLASSICAL_SPIN_CXX_WARNING_FLAGS /W3 /permissive-)
     endif()
 
     if(ENABLE_CUDA AND CMAKE_CUDA_COMPILER)
-        list(APPEND CLASSICAL_SPIN_CUDA_WARNING_FLAGS 
-            -Xcompiler=-Wall 
-            -Xcompiler=-Wextra
-            -Xcompiler=-Wno-sign-compare
-            -Xcompiler=-Wno-sign-conversion
-            -Xcompiler=-Wno-conversion
-            -Xcompiler=-Wno-shadow
-            -Xcompiler=-Wno-old-style-cast
-            -Xcompiler=-Wno-deprecated-copy
-            -Xcompiler=-Wno-float-conversion
-            -Xcompiler=-Wno-unused-parameter
-            -Xcompiler=-Wno-pedantic
-            -Xcompiler=-Wno-reorder
-            -Xcompiler=-Wno-unused-variable
-            -Xcompiler=-Wno-stringop-overread
-            -Xcompiler=-Wno-stringop-overflow
-        )
+        list(APPEND CLASSICAL_SPIN_CUDA_WARNING_FLAGS -Xcompiler=-Wall -Xcompiler=-Wextra)
     endif()
 
     if(CLASSICAL_SPIN_WARNINGS_AS_ERRORS)
@@ -239,7 +246,7 @@ if(CLASSICAL_SPIN_ENABLE_WARNINGS)
 endif()
 
 function(classical_spin_apply_warnings target)
-    if(CLASSICAL_SPIN_ENABLE_WARNINGS)
+    if(CLASSICAL_SPIN_WARNINGS)
         target_compile_options(${target} PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:${CLASSICAL_SPIN_CXX_WARNING_FLAGS}>
             $<$<COMPILE_LANGUAGE:CUDA>:${CLASSICAL_SPIN_CUDA_WARNING_FLAGS}>
@@ -247,44 +254,69 @@ function(classical_spin_apply_warnings target)
     endif()
 endfunction()
 
+# Sanitizers: every C++ target created below (library, executables, tests).
+# UBSan aborts on the first error so a test fails instead of printing.
+if(CLASSICAL_SPIN_SANITIZE)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        message(FATAL_ERROR "CLASSICAL_SPIN_SANITIZE needs GCC or Clang")
+    endif()
+    # -O1 in Debug keeps the Eigen-heavy physics tests within their time limits
+    # (at -O0 under ASan several take > 300 s); stack traces stay usable.
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=undefined>
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Debug>>:-O1>
+    )
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 # CUDA compiler flags
 if(ENABLE_CUDA)
-    # --extended-lambda allows __device__ annotation on lambdas (required for Thrust)
-    set(CMAKE_CUDA_FLAGS "-D__CUDA_NO_HOST_COMPILER_CHECK --extended-lambda --expt-relaxed-constexpr -Wno-deprecated-gpu-targets")
-    set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -DNDEBUG --use_fast_math -lineinfo")
+    # --extended-lambda allows __device__ annotation on lambdas (required for Thrust).
+    # Appended, so flags given by the user or a toolchain file are kept.
+    string(APPEND CMAKE_CUDA_FLAGS " -D__CUDA_NO_HOST_COMPILER_CHECK --extended-lambda --expt-relaxed-constexpr -Wno-deprecated-gpu-targets")
+    set(CMAKE_CUDA_FLAGS_RELEASE "-O3 -DNDEBUG -lineinfo")
     
     # Suppress nvlink warnings about incompatible libraries (32-bit libs on 64-bit system)
     set(CMAKE_CUDA_LINK_FLAGS "${CMAKE_CUDA_LINK_FLAGS} -Xnvlink=-w")
 endif()
 
-# Optimization flags for Release builds
+# Optimization flags for Release builds. CLASSICAL_SPIN_NATIVE=ON (default)
+# keeps the host-tuned set; OFF gives portable binaries (-O3 only).
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-    set(CXX_OPTIMIZATION_FLAGS
-        -O3 -DNDEBUG -march=native -mtune=native -flto
-        -funroll-loops -fomit-frame-pointer -fno-stack-protector
-        -ffp-contract=fast -fno-math-errno -fno-trapping-math -fno-rounding-math
-        -Wno-stringop-overread -Wno-stringop-overflow  # suppress false positives in AVX intrinsics during LTO
-    )
-    
+    if(CLASSICAL_SPIN_NATIVE)
+        set(CXX_OPTIMIZATION_FLAGS
+            -O3 -DNDEBUG -march=native -mtune=native -flto
+            -funroll-loops -fomit-frame-pointer -fno-stack-protector
+            -ffp-contract=fast -fno-math-errno -fno-trapping-math -fno-rounding-math
+            -Wno-stringop-overread -Wno-stringop-overflow  # GCC false positives in AVX intrinsics under LTO
+        )
+        if(OpenMP_CXX_FOUND)
+            list(APPEND CXX_OPTIMIZATION_FLAGS -fopenmp-simd)
+        endif()
+    else()
+        set(CXX_OPTIMIZATION_FLAGS -O3 -DNDEBUG)
+    endif()
+
+    # Double-precision kernels: no register cap (--maxrregcount=32 forced
+    # local-memory spills) and no host -ffast-math (it makes std::isfinite /
+    # isnan unreliable in the host code of the .cu files).
     set(CUDA_OPTIMIZATION_FLAGS
         -O3 -DNDEBUG --use_fast_math --ptxas-options=-v,-O3
-        -lineinfo --maxrregcount=32 --extra-device-vectorization
+        -lineinfo --extra-device-vectorization
     )
-    
+
     set(CUDA_HOST_OPTIMIZATION_FLAGS
-        -Xcompiler=-O3 -Xcompiler=-ffast-math -Xcompiler=-funroll-loops
+        -Xcompiler=-O3 -Xcompiler=-funroll-loops
     )
-    
+
     # AMX intrinsics workaround for nvcc/GCC 12
     set(CUDA_AMX_WORKAROUND
         --compiler-options=-D_AMXTILEINTRIN_H_INCLUDED
         --compiler-options=-D_AMX_INT8INTRIN_H_INCLUDED
         --compiler-options=-D_AMX_BF16INTRIN_H_INCLUDED
     )
-    
-    if(OpenMP_CXX_FOUND)
-        list(APPEND CXX_OPTIMIZATION_FLAGS -fopenmp-simd)
-    endif()
 endif()
 
 # ============================================================================
@@ -303,6 +335,7 @@ set(CLASSICAL_SPIN_HEADERS
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/lattice.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/mixed_lattice.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/phonon_lattice.h
+    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/phonon_config.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/kitaev_bonds.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/io/hdf5_io.h
 )
@@ -322,6 +355,7 @@ set(CORE_SOURCES
     src/core/unitcell_builders.cpp
     src/core/spin_config.cpp
     src/core/phonon_lattice.cpp
+    src/core/phonon_config.cpp
     src/core/gneb.cpp
     # Per-concern TUs split out of the `lattice.h` / `mixed_lattice.h`
     # god-object headers. Each one hosts a topical slice of the class so
@@ -366,16 +400,16 @@ target_include_directories(classical_spin_headers INTERFACE
     $<INSTALL_INTERFACE:include/classical_spin/io>
 )
 target_compile_features(classical_spin_headers INTERFACE cxx_std_20)
-target_link_libraries(classical_spin_headers INTERFACE 
-    OpenMP::OpenMP_CXX 
-    MPI::MPI_CXX 
+target_link_libraries(classical_spin_headers INTERFACE
+    OpenMP::OpenMP_CXX
+    MPI::MPI_CXX
     Eigen3::Eigen
-    ${HDF5_CXX_LIBRARIES}
+    ${CLASSICAL_SPIN_BOOST_TARGETS}
+    ${CLASSICAL_SPIN_HDF5_TARGETS}
 )
 if(ENABLE_CUDA)
     target_link_libraries(classical_spin_headers INTERFACE CUDA::cudart)
 endif()
-target_include_directories(classical_spin_headers INTERFACE ${HDF5_INCLUDE_DIRS})
 target_compile_definitions(classical_spin_headers INTERFACE 
     OPENMP_ENABLED MPI_ENABLED EIGEN3_ENABLED HDF5_ENABLED
 )
@@ -385,12 +419,9 @@ endif()
 
 add_library(classical_spin_core STATIC ${CORE_SOURCES})
 target_compile_features(classical_spin_core PUBLIC cxx_std_20)
-target_link_libraries(classical_spin_core PUBLIC 
+target_link_libraries(classical_spin_core PUBLIC
     classical_spin_headers
-    Eigen3::Eigen
-    ${HDF5_CXX_LIBRARIES}
 )
-target_include_directories(classical_spin_core PUBLIC ${HDF5_INCLUDE_DIRS})
 target_include_directories(classical_spin_core PUBLIC 
     $<BUILD_INTERFACE:${CLASSICAL_SPIN_INCLUDE_DIR}>
     $<INSTALL_INTERFACE:include>
@@ -413,19 +444,17 @@ if(ENABLE_CUDA AND GPU_SOURCES)
         CUDA_RESOLVE_DEVICE_SYMBOLS ON
     )
     
-    target_include_directories(classical_spin_gpu PUBLIC 
+    target_include_directories(classical_spin_gpu PUBLIC
         $<BUILD_INTERFACE:${CLASSICAL_SPIN_INCLUDE_DIR}>
         $<INSTALL_INTERFACE:include>
-        ${Boost_INCLUDE_DIRS}
-        ${HDF5_INCLUDE_DIRS}
     )
-    
-    target_link_libraries(classical_spin_gpu PUBLIC 
+
+    # One CUDA runtime for the whole program (classical_spin_headers links the
+    # shared CUDA::cudart; mixing it with cudart_static is unsupported).
+    # cuBLAS / cuRAND are not used.
+    target_link_libraries(classical_spin_gpu PUBLIC
         classical_spin_headers
-        Eigen3::Eigen
-        CUDA::cudart_static CUDA::cuda_driver CUDA::cublas CUDA::curand
-        MPI::MPI_CXX
-        ${HDF5_CXX_LIBRARIES}
+        CUDA::cudart
     )
     
     target_compile_definitions(classical_spin_gpu PUBLIC 
@@ -466,15 +495,17 @@ function(add_optimized_executable exec_name source_file)
     
     target_compile_options(${exec_name} PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:${CXX_OPTIMIZATION_FLAGS}>
-        $<$<COMPILE_LANGUAGE:CXX>:-g1>
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:-g1>
         $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_OPTIMIZATION_FLAGS}>
         $<$<COMPILE_LANGUAGE:CUDA>:${CUDA_HOST_OPTIMIZATION_FLAGS}>
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
     )
-    # Suppress LTO warnings from AVX intrinsics (GCC bug with -flto and avx512)
-    target_link_options(${exec_name} PRIVATE
-        -Wno-stringop-overread -Wno-stringop-overflow
-    )
+    # GCC false positives in AVX intrinsics during the LTO link (native builds)
+    if(CLASSICAL_SPIN_NATIVE AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_options(${exec_name} PRIVATE
+            -Wno-stringop-overread -Wno-stringop-overflow
+        )
+    endif()
     classical_spin_apply_warnings(${exec_name})
     
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -490,11 +521,34 @@ endfunction()
 # (split out of spin_solver.cpp for parallel compilation and readability).
 add_optimized_executable(spin_solver
     src/apps/spin_solver.cpp
+    src/apps/system_factory.cpp
     src/apps/runners_lattice.cpp
     src/apps/runners_phonon.cpp
+    src/apps/runners_population_annealing.cpp
     src/apps/runners_mixed.cpp
     src/apps/runners_parameter_sweep.cpp
 )
+
+# Provenance for spin_solver's run_info.txt: git describe ("unknown" outside a
+# git checkout), compiler, build type and flags. Regenerated at every build;
+# the header only changes (and spin_solver only recompiles) when they do.
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _classical_spin_bt)
+string(JOIN " " _classical_spin_flags ${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_classical_spin_bt}}
+       ${CXX_OPTIMIZATION_FLAGS})
+add_custom_target(classical_spin_build_info
+    COMMAND ${CMAKE_COMMAND}
+            -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}
+            -DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/src/apps/build_info.h.in
+            -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/classical_spin_build_info.h
+            "-DCLASSICAL_SPIN_CXX_COMPILER=${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}"
+            "-DCLASSICAL_SPIN_BUILD_TYPE=${CMAKE_BUILD_TYPE}"
+            "-DCLASSICAL_SPIN_CXX_FLAGS=${_classical_spin_flags}"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/src/apps/build_info.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/classical_spin_build_info.h
+    COMMENT "Recording git describe / build flags for run_info.txt"
+    VERBATIM)
+add_dependencies(spin_solver classical_spin_build_info)
+target_include_directories(spin_solver PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # Symmetry + finite-difference regression tests for the NCTO E1
 # magnetoelastic Hamiltonian (PhononLattice). Verifies the form-factor
@@ -505,27 +559,27 @@ add_optimized_executable(test_e1_phonon_regressions src/apps/test_e1_phonon_regr
 
 # 3Q / zigzag operating point and static magnetoelastic bias: T=0 quench from a
 # seed at frozen E1 amplitude, over a J7 grid.
-add_optimized_executable(ncto_operating_point src/apps/ncto_operating_point.cpp src/apps/runners_phonon.cpp)
+add_optimized_executable(ncto_operating_point src/apps/ncto_operating_point.cpp)
 
 # THz pulse scan: does one pulse convert 3Q into zigzag, as a function of J7,
 # field amplitude and polarization?  Reports the M-point order parameters vs time.
-add_optimized_executable(ncto_pulse_scan src/apps/ncto_pulse_scan.cpp src/apps/runners_phonon.cpp)
+add_optimized_executable(ncto_pulse_scan src/apps/ncto_pulse_scan.cpp)
 
 # Same pulse at FINITE temperature (Langevin). Barrier crossing is impossible in the
 # T=0 deterministic dynamics, so nucleation can only be tested here.
-add_optimized_executable(ncto_pulse_thermal src/apps/ncto_pulse_thermal.cpp src/apps/runners_phonon.cpp)
+add_optimized_executable(ncto_pulse_thermal src/apps/ncto_pulse_thermal.cpp)
 
 # Same, but with the Bose-coloured thermostat, an uninterrupted noise stream, and the
 # linear (E-channel) tilt emitted directly as spin_phonon_energy()/N.  Supersedes
 # ncto_pulse_thermal; see the header comment there for why all three matter.
-add_optimized_executable(ncto_pulse_thermal2 src/apps/ncto_pulse_thermal2.cpp src/apps/runners_phonon.cpp)
+add_optimized_executable(ncto_pulse_thermal2 src/apps/ncto_pulse_thermal2.cpp)
 
 # Exact PhononLattice energy evaluator for offline reaction-coordinate diagnostics.
-add_optimized_executable(evaluate_phonon_energy_path src/apps/evaluate_phonon_energy_path.cpp src/apps/runners_phonon.cpp)
+add_optimized_executable(evaluate_phonon_energy_path src/apps/evaluate_phonon_energy_path.cpp)
 
 # GNEB force/energy evaluator: per-site effective field + energy + strain force
 # for a batch of band images (real geodesic nudged elastic band, driven from Python).
-add_optimized_executable(gneb_field_eval src/apps/gneb_field_eval.cpp src/apps/runners_phonon.cpp)
+add_optimized_executable(gneb_field_eval src/apps/gneb_field_eval.cpp)
 
 # Regression tests for mixed SU2-SU3 trilinear bookkeeping
 add_optimized_executable(test_mixed_trilinear_regressions src/apps/test_mixed_trilinear_regressions.cpp)
@@ -572,10 +626,19 @@ add_optimized_executable(test_hdf5_pt src/test_hdf5_pt.cpp)
 # the local-update kernels in isolation.
 add_optimized_executable(bench_mc src/apps/bench_mc.cpp)
 
+# MixedLattice (TmFeO3, every production coupling class) single-thread sweep
+# timings: Metropolis (uniform / Gaussian / interleaved), overrelaxation,
+# heat bath, T = 0 descent, total energy.
+add_optimized_executable(bench_mixed_mc src/apps/bench_mixed_mc.cpp)
+
 # Molecular-dynamics RHS micro-benchmark (RHS-calls/sec for each LLG /
 # spin-strain ODE kernel on a few canonical models). Same intent as
 # bench_mc but for the time-evolution side of the library.
 add_optimized_executable(bench_md src/apps/bench_md.cpp)
+
+# PhononLattice (NCTO spin-phonon) hot-path micro-benchmark: coupled RHS,
+# Metropolis / overrelaxation sweeps, local field, total energy.
+add_optimized_executable(bench_phonon src/apps/bench_phonon.cpp)
 
 # Integrator-level micro-benchmark for Ingredient XVIII (pump-probe
 # default tolerance relaxation + rk54 dispatch fix). Times
@@ -590,22 +653,78 @@ add_optimized_executable(bench_integrators src/apps/bench_integrators.cpp)
 # methods (euler/rk2/rk4/ssprk53/dopri5). No-op when built without CUDA.
 add_optimized_executable(test_mixed_gpu_cpu_equivalence src/apps/test_mixed_gpu_cpu_equivalence.cpp)
 
-# Lattice-geometry and known-limit tests (tests/): every unit-cell builder's
-# bonds against the geometric neighbour shells, and the classical nearest-
-# neighbour pyrochlore spin-ice ground state.
-set(CLASSICAL_SPIN_GEOMETRY_TESTS
+# MPI driver test of the spin-phonon model (registered below, run with 2 and 3 ranks)
+add_optimized_executable(test_phonon_mpi tests/test_phonon_mpi.cpp)
+
+# Physics validation suite (tests/): every kernel is checked against a result
+# known independently of the code -- closed-form statistical mechanics, exact
+# Boltzmann quadrature for tiny clusters, analytic precession / magnon
+# frequencies and known classical ground states.
+set(CLASSICAL_SPIN_PHYSICS_TESTS
+    test_rng
+    test_mc_statistics
+    test_mc_exact
+    test_md_exact
+    test_md_drivers
+    test_sa_ground_state
+    test_mixed_md
+    test_mixed_mc_exact
+    test_mixed_mc_kernels
+    test_mixed_pump_probe
+    test_phonon_dynamics
+    test_pt_ladder
     test_unitcell_geometry
     test_pyrochlore_spin_ice
+    test_population_annealing
+    test_config
+    test_config_spin_io
+    test_observables
+    test_gpu_tableaux
 )
-foreach(t IN LISTS CLASSICAL_SPIN_GEOMETRY_TESTS)
+foreach(t IN LISTS CLASSICAL_SPIN_PHYSICS_TESTS)
     add_optimized_executable(${t} tests/${t}.cpp)
 endforeach()
+# test_config parses every example configuration and scans the sources for
+# get_param keys (the Hamiltonian-key registry must cover them).
+target_compile_definitions(test_config PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+add_optimized_executable(test_md_mpi_scan tests/test_md_mpi_scan.cpp)
 
 if(BUILD_TESTING)
-    foreach(t IN LISTS CLASSICAL_SPIN_GEOMETRY_TESTS)
-        add_test(NAME ${t} COMMAND ${t})
-        set_tests_properties(${t} PROPERTIES TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=2")
+    foreach(t IN LISTS CLASSICAL_SPIN_PHYSICS_TESTS)
+        add_test(NAME physics_${t} COMMAND ${t})
+        set_tests_properties(physics_${t} PROPERTIES TIMEOUT 300 LABELS physics
+                             ENVIRONMENT "OMP_NUM_THREADS=2")
     endforeach()
+    # MPI delay scan: dynamic scheduling, sub-communicators, error propagation.
+    add_test(NAME physics_md_mpi_scan
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 3 --oversubscribe --allow-run-as-root
+                     $<TARGET_FILE:test_md_mpi_scan>)
+    set_tests_properties(physics_md_mpi_scan PROPERTIES TIMEOUT 300 LABELS physics
+                         ENVIRONMENT "OMP_NUM_THREADS=1")
+    # The pump-probe test also runs on 4 MPI ranks (dynamic scheduling, error
+    # propagation); the single-rank entry above exercises the serial fallback.
+    add_test(NAME physics_test_mixed_pump_probe_mpi4
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 --oversubscribe --allow-run-as-root
+                     $<TARGET_FILE:test_mixed_pump_probe>)
+    set_tests_properties(physics_test_mixed_pump_probe_mpi4 PROPERTIES TIMEOUT 300 LABELS physics
+                         ENVIRONMENT "OMP_NUM_THREADS=1")
+    # Parallel tempering on 4 MPI ranks against exact results (oversubscribed:
+    # the CI container may have fewer cores; it runs as root).
+    add_optimized_executable(test_pt_mpi tests/test_pt_mpi.cpp)
+    add_test(NAME physics_test_pt_mpi
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4 --oversubscribe --allow-run-as-root
+                     $<TARGET_FILE:test_pt_mpi>)
+    # Exchange rounds synchronise rank pairs; yielding while idle keeps the
+    # oversubscribed ranks from starving each other.
+    set_tests_properties(physics_test_pt_mpi PROPERTIES TIMEOUT 600 LABELS "physics;mpi"
+                         ENVIRONMENT "OMP_NUM_THREADS=1;OMPI_MCA_mpi_yield_when_idle=1")
+    # Population annealing: the same population split over 3 ranks must give
+    # bitwise the result of one rank (layout-independent random streams).
+    add_test(NAME physics_test_population_annealing_mpi3
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 3 --oversubscribe --allow-run-as-root
+                     $<TARGET_FILE:test_population_annealing>)
+    set_tests_properties(physics_test_population_annealing_mpi3 PROPERTIES TIMEOUT 300 LABELS "physics;mpi"
+                         ENVIRONMENT "OMP_NUM_THREADS=1")
     add_test(NAME e1_phonon_regressions COMMAND test_e1_phonon_regressions)
     add_test(NAME mixed_trilinear_regressions COMMAND test_mixed_trilinear_regressions)
     add_test(NAME global_frame_equivalence COMMAND test_global_frame_equivalence)
@@ -616,10 +735,63 @@ if(BUILD_TESTING)
     set_tests_properties(pulse_chunking_alignment PROPERTIES TIMEOUT 30)
     add_test(NAME mixed_gpu_cpu_equivalence COMMAND test_mixed_gpu_cpu_equivalence)
     set_tests_properties(mixed_gpu_cpu_equivalence PROPERTIES TIMEOUT 300)
+    # PhononLattice MPI drivers: tau-parallel 2DCS file == serial file, replica exchange
+    # carries the lattice sector; and the spin_solver NCTO 2DCS runner terminates under MPI
+    # (it deadlocked: a COMM_WORLD collective was called from rank 0 only).
+    if(MPIEXEC_EXECUTABLE)
+        foreach(np 2 3)
+            add_test(NAME mpi_phonon_drivers_np${np}
+                     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np} --oversubscribe
+                             --allow-run-as-root $<TARGET_FILE:test_phonon_mpi>)
+            set_tests_properties(mpi_phonon_drivers_np${np} PROPERTIES TIMEOUT 180 LABELS mpi
+                                 ENVIRONMENT "OMP_NUM_THREADS=1"
+                                 WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+        endforeach()
+        add_test(NAME mpi_ncto_2dcs
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 --oversubscribe --allow-run-as-root
+                         $<TARGET_FILE:spin_solver> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ncto_2dcs_mpi.param)
+        set_tests_properties(mpi_ncto_2dcs PROPERTIES TIMEOUT 180 LABELS mpi
+                             PASS_REGULAR_EXPRESSION "PhononLattice 2DCS completed"
+                             ENVIRONMENT "OMP_NUM_THREADS=1"
+                             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+        # Parameter sweep with 3 points on 2 ranks (deadlocked on COMM_WORLD
+        # barriers inside the runners) over a typed key.
+        add_test(NAME mpi_sweep_uneven
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 --oversubscribe --allow-run-as-root
+                         $<TARGET_FILE:spin_solver> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/sweep_uneven_mpi.param)
+        set_tests_properties(mpi_sweep_uneven PROPERTIES TIMEOUT 180 LABELS mpi
+                             PASS_REGULAR_EXPRESSION "Parameter sweep completed \\(3 points\\)"
+                             ENVIRONMENT "OMP_NUM_THREADS=1"
+                             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+        # A failing run reports "[rank r] error: ..." and aborts every rank
+        # (instead of hanging, or continuing from random spins).
+        add_test(NAME mpi_runtime_error_aborts
+                 COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 --oversubscribe --allow-run-as-root
+                         $<TARGET_FILE:spin_solver> ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/missing_seed_mpi.param)
+        set_tests_properties(mpi_runtime_error_aborts PROPERTIES TIMEOUT 120 LABELS mpi
+                             PASS_REGULAR_EXPRESSION "\\[rank [0-9]+\\] error: .*no_such_seed_file"
+                             FAIL_REGULAR_EXPRESSION "completed successfully"
+                             ENVIRONMENT "OMP_NUM_THREADS=1"
+                             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+    endif()
+    # End-to-end smoke tests of every simulation mode, sweeps (uneven MPI
+    # splits, typed keys, PT groups), provenance and error exits.
+    add_test(NAME smoke_spin_solver
+             COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke/run_smoke.sh $<TARGET_FILE:spin_solver>)
+    set_tests_properties(smoke_spin_solver PROPERTIES TIMEOUT 900 LABELS smoke
+                         ENVIRONMENT "OMP_NUM_THREADS=1")
     add_test(NAME hdf5_pt_writer_smoke COMMAND test_hdf5_pt)
     set_tests_properties(hdf5_pt_writer_smoke PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     )
+    # Correlation accumulator MPI reduction on 3 ranks (bin-wise sums, collective
+    # geometry check).
+    add_optimized_executable(test_observables_mpi tests/test_observables_mpi.cpp)
+    add_test(NAME physics_test_observables_mpi
+             COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 3 --oversubscribe --allow-run-as-root
+                     $<TARGET_FILE:test_observables_mpi>)
+    set_tests_properties(physics_test_observables_mpi PROPERTIES TIMEOUT 120 LABELS "physics;mpi"
+                         ENVIRONMENT "OMP_NUM_THREADS=1")
 
 endif()
 
@@ -673,11 +845,33 @@ if(TARGET classical_spin_gpu)
     message(STATUS "  CUDA sources: ${GPU_SOURCES}")
 endif()
 
+message(STATUS "Options: NATIVE=${CLASSICAL_SPIN_NATIVE} SANITIZE=${CLASSICAL_SPIN_SANITIZE} WARNINGS=${CLASSICAL_SPIN_WARNINGS}")
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     message(STATUS "")
     message(STATUS "Optimization Flags:")
-    message(STATUS "  C++: -O3 -march=native -flto ...")
-    message(STATUS "  CUDA: -O3 --use_fast_math ...")
+    message(STATUS "  C++: ${CXX_OPTIMIZATION_FLAGS}")
+    if(ENABLE_CUDA)
+        message(STATUS "  CUDA: ${CUDA_OPTIMIZATION_FLAGS}")
+    endif()
 endif()
 
 message(STATUS "===========================================================")
+
+# Sanitizer runs of every test registered above: LeakSanitizer ignores the
+# allocations Open MPI keeps until exit (tests/sanitizers/lsan.supp lists only
+# third-party modules, so leaks in project code still fail the test), and the
+# time limits are four times longer (instrumented code runs 3-10x slower).
+if(CLASSICAL_SPIN_SANITIZE AND BUILD_TESTING)
+    get_property(_classical_spin_tests DIRECTORY PROPERTY TESTS)
+    foreach(_t IN LISTS _classical_spin_tests)
+        set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT
+            "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/lsan.supp:print_suppressions=0")
+        get_property(_timeout TEST ${_t} PROPERTY TIMEOUT)
+        if(_timeout)
+            math(EXPR _timeout "${_timeout} * 4")
+            set_property(TEST ${_t} PROPERTY TIMEOUT ${_timeout})
+        endif()
+    endforeach()
+    unset(_timeout)
+    unset(_classical_spin_tests)
+endif()

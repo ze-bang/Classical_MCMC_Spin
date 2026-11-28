@@ -5,7 +5,14 @@
 #include "simple_linear_alg.h"
 #include "hdf5_io.h"
 #include "classical_spin/mc/mc_common.h"      // Common MC structs & templates
-#include "classical_spin/lattice/pulse_chunking.h"  // W3 segments + Ingredient XVIII tols
+#include "classical_spin/mc/parallel_tempering.h"  // replica-exchange engine + ladder tuning
+#include "classical_spin/lattice/pulse_chunking.h"  // default pump-probe tolerances
+#include "classical_spin/lattice/correlation_accumulator.h"  // FFT spin / dimer correlations
+#include "classical_spin/dynamics/spin_integrators.h"  // geometric / Langevin spin integrators
+#include "classical_spin/dynamics/drive.h"             // DriveSchedule, Pulse
+#include "classical_spin/dynamics/time_grid.h"         // TimeGrid, delay_grid
+#include "classical_spin/io/spin_table.h"               // spin configuration text files
+#include "classical_spin/core/su3_mc.h"                 // SU(3) Monte Carlo moves on CP^2
 #include <vector>
 #include <functional>
 #include <random>
@@ -20,30 +27,20 @@
 #include <algorithm>
 #include <filesystem>
 #include <mpi.h>
-#include <boost/numeric/odeint.hpp>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-
-// Include Boost uBLAS for implicit solvers (rosenbrock4, implicit_euler)
-#include <boost/numeric/ublas/vector.hpp>
-#include <boost/numeric/ublas/matrix.hpp>
-#include <boost/numeric/odeint/stepper/rosenbrock4.hpp>
-#include <boost/numeric/odeint/stepper/rosenbrock4_controller.hpp>
-#include <boost/numeric/odeint/stepper/rosenbrock4_dense_output.hpp>
-#include <boost/numeric/odeint/stepper/implicit_euler.hpp>
+// Boost.Odeint is used only by src/core/lattice_md.cpp (integrate_on_grid);
+// keeping it out of this header spares every other TU its compile cost.
 
 #ifdef HDF5_ENABLED
 #include "hdf5_io.h"
 #endif
 
-// GPU support: API header for all C++ TUs, full .cuh only for CUDA TUs
+// GPU support: the opaque host API (no .cu file includes this header).
 #ifdef CUDA_ENABLED
 #include "lattice_gpu_api.h"
-#endif
-
-#if defined(CUDA_ENABLED) && defined(__CUDACC__)
-#include "lattice_gpu.cuh"
+#include "classical_spin/gpu/gpu_handle.h"
 #endif
 
 // Optional profiling instrumentation
@@ -85,359 +82,6 @@ struct SAParams {
     vector<double> probe_T;
     vector<double> probe_acc;
     vector<double> probe_tau;
-};
-
-/**
- * Real-space correlation accumulator for efficient finite-T structure factor calculation
- * 
- * Stores spin-spin and dimer-dimer correlations binned by displacement, enabling:
- * - Post-hoc Fourier transform to any q-point: S(q) = Σ_Δr C(Δr) exp(-i q·Δr)
- * - Fixed storage regardless of number of MC samples
- * - Online error estimation via binning analysis
- * 
- * Storage: O(N_cells × N_sub² × 9) for spin correlations
- *        + O(N_cells × N_bond × N_bond²) for dimer correlations
- * vs O(N_sites × N_samples) for full snapshots
- */
-struct RealSpaceCorrelationAccumulator {
-    // ========== LATTICE GEOMETRY ==========
-    size_t dim1, dim2, dim3;           // Lattice dimensions
-    size_t n_sites;                     // Total sites
-    size_t n_sublattices;               // Sites per unit cell (N_atoms)
-    size_t spin_dim;                    // Dimension of spin vectors
-    
-    // ========== INDEXING WITH SYMMETRY ==========
-    // Cell displacements: (Δn1, Δn2, Δn3) → linear index
-    // For PBC: Δn1 ∈ [0, dim1), Δn2 ∈ [0, dim2), Δn3 ∈ [0, dim3)
-    size_t n_cell_displacements;        // dim1 * dim2 * dim3
-    
-    // Sublattice pairs with symmetry: (sub_i, sub_j) with sub_i ≤ sub_j
-    // For n_sub=4: (0,0), (0,1), (0,2), (0,3), (1,1), (1,2), (1,3), (2,2), (2,3), (3,3)
-    size_t n_sublattice_pairs;          // n_sublattices * (n_sublattices + 1) / 2
-    
-    // Spin components with symmetry: (α, β) with α ≤ β
-    // (x,x), (x,y), (x,z), (y,y), (y,z), (z,z) = 6 components
-    static constexpr size_t n_spin_components = 6;
-    
-    // ========== SPIN-SPIN CORRELATIONS ==========
-    // C^{αβ}_{sub_pair}(Δcell) = <S_i^α S_j^β + S_i^β S_j^α> / 2  for α≠β
-    //                          = <S_i^α S_j^α>                     for α=β
-    // Shape: [n_cell_displacements][n_sublattice_pairs][n_spin_components]
-    vector<double> spin_corr_sum;       // Σ samples
-    vector<double> spin_corr_sq_sum;    // Σ samples² (for error)
-    
-    // Sublattice-resolved single-site averages (for connected correlator)
-    vector<Eigen::Vector3d> spin_mean_sum;      // [n_sublattices] Σ <S_α>
-    vector<Eigen::Vector3d> spin_mean_sq_sum;   // For error estimation
-    
-    // ========== DIMER-DIMER CORRELATIONS ==========
-    // Bond type = sublattice pair (i,j) with i ≤ j that the bond connects
-    // For pyrochlore (n_sub=4): 10 bond types
-    size_t n_bond_types;                // = n_sublattice_pairs
-    
-    // Dimer components: D^α = S_i^α S_j^α for α ∈ {x, y, z}
-    static constexpr size_t n_dimer_components = 3;  // x, y, z
-    
-    // Dimer correlation: <D^α_μ(0) D^α_ν(ΔR)> for same spin component α
-    // Shape: [n_cell_displacements][n_bond_types][n_bond_types][n_dimer_components]
-    // Flattened: [cell_disp * n_bond_types * n_bond_types * 3]
-    vector<double> dimer_corr_sum;      // Σ samples
-    vector<double> dimer_corr_sq_sum;   // For error
-    
-    // Bond-type and component resolved means: <D^α_μ>
-    // Shape: [n_bond_types][n_dimer_components]
-    vector<double> dimer_mean_sum;      // <D^α_μ> for each bond type and component
-    vector<double> dimer_mean_sq_sum;   // For error
-    
-    // ========== DISPLACEMENT GEOMETRY ==========
-    vector<Eigen::Vector3d> cell_displacement_vectors;  // Real-space ΔR for each cell offset
-    vector<array<int, 3>> cell_displacement_indices;    // (Δn1, Δn2, Δn3)
-    vector<Eigen::Vector3d> sublattice_positions_;      // Sublattice positions within unit cell
-
-    // ========== CACHED LOOKUP TABLES (filled once in initialize()) ==========
-    //
-    // Pre-computed displaced_cell_idx[disp_idx * n_cells + cell_i] = cell_j,
-    // where cell_j is the cell index obtained by translating cell_i by the
-    // displacement (dn1, dn2, dn3) corresponding to disp_idx, modulo PBC.
-    //
-    // This lookup is purely geometric (depends only on dim1*dim2*dim3) and was
-    // previously rebuilt on **every** call to
-    // accumulate_spin_correlations / accumulate_dimer_correlations — a 24 MB
-    // allocation per measurement on a 12³ unit-cell grid. Cached here so the
-    // hot accumulation loop becomes a flat array lookup with no allocation.
-    vector<size_t> displaced_cell_idx_cache;            // size n_cells * n_cells
-
-    // Reusable scratch buffer for the per-call sublattice-resolved spin
-    // layout used by accumulate_spin_correlations. Allocated once on first
-    // use, sized to n_sublattices * n_cells. This replaces a fresh
-    // vector<vector<Eigen::Vector3d>> on every call.
-    mutable vector<Eigen::Vector3d> spins_by_sub_buf;   // size n_sublattices * n_cells
-    
-    // ========== BOOKKEEPING ==========
-    size_t n_samples;                   // Number of accumulated samples
-    bool initialized;
-    
-    // ========== CONSTRUCTORS ==========
-    RealSpaceCorrelationAccumulator() : n_samples(0), initialized(false) {}
-    
-    /**
-     * Initialize for given lattice geometry
-     * 
-     * @param d1, d2, d3    Lattice dimensions
-     * @param n_sub         Number of sublattices (atoms per unit cell)
-     * @param n_bonds       Number of distinct bond types (ignored, will be set to n_sublattice_pairs)
-     * @param sdim          Spin dimension (typically 3)
-     * @param lattice_vectors  The 3 lattice vectors (a1, a2, a3)
-     * @param sublattice_positions  Positions within unit cell for each sublattice
-     */
-    void initialize(size_t d1, size_t d2, size_t d3, 
-                   size_t n_sub, size_t /* n_bonds */, size_t sdim,
-                   const array<Eigen::Vector3d, 3>& lattice_vectors,
-                   const vector<Eigen::Vector3d>& sublattice_positions);
-    
-    /**
-     * Get cell displacement index (no sublattice info)
-     */
-    size_t cell_displacement_index(size_t dn1, size_t dn2, size_t dn3) const {
-        return (dn1 * dim2 + dn2) * dim3 + dn3;
-    }
-    
-    /**
-     * Get sublattice pair index with symmetry: (i,j) → index, requires i ≤ j
-     * For n_sub=4: (0,0)→0, (0,1)→1, (0,2)→2, (0,3)→3, (1,1)→4, (1,2)→5, ...
-     * This is also the bond type index for bonds connecting sublattices i and j.
-     */
-    size_t sublattice_pair_index(size_t sub_i, size_t sub_j) const {
-        size_t s_min = std::min(sub_i, sub_j);
-        size_t s_max = std::max(sub_i, sub_j);
-        return s_min * (2 * n_sublattices - s_min - 1) / 2 + s_max;
-    }
-    
-    /**
-     * Inverse of sublattice_pair_index: index → (sub_i, sub_j) with i ≤ j
-     * Also gives the sublattices that a bond type connects.
-     */
-    pair<size_t, size_t> bond_type_to_sublattices(size_t bond_type) const {
-        // Triangular number inversion
-        size_t sub_i = 0;
-        size_t cumsum = n_sublattices;
-        while (bond_type >= cumsum) {
-            sub_i++;
-            cumsum += (n_sublattices - sub_i);
-        }
-        size_t sub_j = bond_type - (sub_i == 0 ? 0 : sub_i * n_sublattices - sub_i * (sub_i + 1) / 2);
-        return {sub_i, sub_j};
-    }
-    
-    /**
-     * Get bond center position for a given bond type (within unit cell)
-     * Bond center = (r_sub_i + r_sub_j) / 2
-     */
-    Eigen::Vector3d bond_center(size_t bond_type) const;
-    
-    /**
-     * Get spin component index with symmetry: (α,β) → index, requires α ≤ β
-     * (0,0)→0, (0,1)→1, (0,2)→2, (1,1)→3, (1,2)→4, (2,2)→5
-     */
-    static size_t spin_component_index(size_t alpha, size_t beta) {
-        size_t a_min = std::min(alpha, beta);
-        size_t a_max = std::max(alpha, beta);
-        return a_min * (2 * 3 - a_min - 1) / 2 + a_max;
-    }
-    
-    /**
-     * Get full spin correlation index
-     * @return Index into spin_corr_sum array
-     */
-    size_t spin_corr_index(size_t cell_disp_idx, size_t sub_pair_idx, size_t spin_comp_idx) const {
-        return (cell_disp_idx * n_sublattice_pairs + sub_pair_idx) * n_spin_components + spin_comp_idx;
-    }
-    
-    /**
-     * Get dimer correlation index
-     * Shape: [n_cell_displacements][n_bond_types][n_bond_types][n_dimer_components]
-     * @param cell_disp_idx  Cell displacement index
-     * @param type_mu        Bond type at origin
-     * @param type_nu        Bond type at displaced cell
-     * @param comp           Dimer component (0=x, 1=y, 2=z)
-     */
-    size_t dimer_corr_index(size_t cell_disp_idx, size_t type_mu, size_t type_nu, size_t comp) const {
-        return ((cell_disp_idx * n_bond_types + type_mu) * n_bond_types + type_nu) * n_dimer_components + comp;
-    }
-    
-    /**
-     * Get dimer mean index
-     * Shape: [n_bond_types][n_dimer_components]
-     */
-    size_t dimer_mean_index(size_t bond_type, size_t comp) const {
-        return bond_type * n_dimer_components + comp;
-    }
-    
-    /**
-     * Accumulate one sample of spin-spin correlations
-     * Call this every probe_rate MC sweeps
-     * 
-     * Uses symmetry: C^{αβ}_{ij} = C^{βα}_{ji}, so we store symmetrized form
-     * 
-     * OPTIMIZED: Pre-compute spin arrays organized by sublattice for cache efficiency,
-     * then use direct indexing instead of per-cell modular arithmetic.
-     * 
-     * @param spins         Current spin configuration [n_sites]
-     * @param site_to_sub   Mapping from site index to sublattice index (unused, kept for API)
-     * @param site_to_cell  Mapping from site index to (n1, n2, n3) cell indices (unused, kept for API)
-     */
-    void accumulate_spin_correlations(
-        const vector<Eigen::VectorXd>& spins,
-        const function<size_t(size_t)>& /* site_to_sublattice */,
-        const function<array<size_t, 3>(size_t)>& /* site_to_cell */) 
-;
-    
-    /**
-     * Accumulate dimer-dimer correlations
-     * 
-     * Dimer operator: D^α_b = S_i^α S_j^α for α ∈ {x, y, z}
-     * Correlator: <D^α_μ(0) D^α_ν(ΔR)> for each component α
-     * 
-     * OPTIMIZED: Pre-compute cell displacement lookup, avoid repeated modular arithmetic.
-     * 
-     * @param spins         Current spin configuration
-     * @param bonds         List of (site_i, site_j) pairs defining bonds
-     * @param bond_types    Bond type index for each bond (= sublattice pair index)
-     * @param bond_cells    Unit cell indices (n1, n2, n3) for each bond's "home" cell
-     */
-    void accumulate_dimer_correlations(
-        const vector<Eigen::VectorXd>& spins,
-        const vector<array<size_t, 2>>& bonds,
-        const vector<size_t>& bond_types,
-        const vector<array<size_t, 3>>& bond_cells)
-;
-    
-    /**
-     * Compute spin structure factor S^{αβ}(q) at arbitrary q-point
-     * Sublattice-resolved: S(q) = Σ_{ΔR,s,s'} C_{ss'}(ΔR) exp(-i q·(ΔR + r_s' - r_s))
-     * 
-     * @param q           Wavevector in Cartesian coordinates
-     * @param connected   If true, subtract <S_i><S_j> (use for susceptibility)
-     * @return 3x3 matrix S^{αβ}(q) (symmetric form)
-     */
-    Eigen::Matrix3d compute_Sq(const Eigen::Vector3d& q, bool connected = true) const;
-    
-    /**
-     * Compute dimer structure factor at arbitrary q
-     * S_D^{αμν}(q) = Σ_ΔR χ^α_D(ΔR,μ,ν) exp(-i q·Δr_bond)
-     * 
-     * where Δr_bond = ΔR + center(ν) - center(μ) is the displacement between bond centers
-     * and center(μ) = (r_{sub_i} + r_{sub_j})/2 for a bond connecting sublattices i,j
-     * 
-     * Returns array of 3 matrices [n_bond_types × n_bond_types], one per component (x,y,z)
-     * 
-     * @param q           Wavevector in Cartesian coordinates  
-     * @param connected   If true, subtract <D^α_μ><D^α_ν>
-     * @return array of 3 matrices for x, y, z dimer components
-     */
-    array<Eigen::MatrixXd, 3> compute_Sq_dimer(const Eigen::Vector3d& q, bool connected = true) const;
-    
-    /**
-     * Compute total dimer structure factor (sum over components)
-     * S_D^{μν}(q) = Σ_α S_D^{αμν}(q) = Σ_α Σ_ΔR <D^α_μ(0) D^α_ν(ΔR)> exp(-i q·ΔR)
-     */
-    Eigen::MatrixXd compute_Sq_dimer_total(const Eigen::Vector3d& q, bool connected = true) const;
-    
-    /**
-     * Compute S(q) with error estimate using variance
-     * Returns (mean, error) pair for each matrix element
-     */
-    pair<Eigen::Matrix3d, Eigen::Matrix3d> compute_Sq_with_error(
-        const Eigen::Vector3d& q, bool connected = true) const 
-    {
-        if (n_samples < 2) {
-            return {compute_Sq(q, connected), Eigen::Matrix3d::Zero()};
-        }
-        
-        // For proper error estimation, return zero error for now
-        // (would need jackknife/bootstrap for correlated samples)
-        return {compute_Sq(q, connected), Eigen::Matrix3d::Zero()};
-    }
-    
-    /**
-     * Reset accumulator (keep geometry, clear statistics)
-     */
-    void reset() {
-        std::fill(spin_corr_sum.begin(), spin_corr_sum.end(), 0.0);
-        std::fill(spin_corr_sq_sum.begin(), spin_corr_sq_sum.end(), 0.0);
-        for (auto& m : spin_mean_sum) m.setZero();
-        for (auto& m : spin_mean_sq_sum) m.setZero();
-        std::fill(dimer_corr_sum.begin(), dimer_corr_sum.end(), 0.0);
-        std::fill(dimer_corr_sq_sum.begin(), dimer_corr_sq_sum.end(), 0.0);
-        std::fill(dimer_mean_sum.begin(), dimer_mean_sum.end(), 0.0);
-        std::fill(dimer_mean_sq_sum.begin(), dimer_mean_sq_sum.end(), 0.0);
-        n_samples = 0;
-    }
-    
-    /**
-     * Merge another accumulator into this one (for MPI reduction)
-     */
-    void merge(const RealSpaceCorrelationAccumulator& other);
-    
-    /**
-     * Get storage size in bytes
-     */
-    size_t storage_bytes() const {
-        size_t spin_storage = spin_corr_sum.size() * 2 * sizeof(double);
-        spin_storage += n_sublattices * 2 * sizeof(Eigen::Vector3d);
-        size_t dimer_storage = dimer_corr_sum.size() * 2 * sizeof(double);
-        dimer_storage += n_bond_types * 2 * sizeof(double);
-        size_t geometry_storage = cell_displacement_vectors.size() * sizeof(Eigen::Vector3d);
-        geometry_storage += cell_displacement_indices.size() * sizeof(array<int, 3>);
-        geometry_storage += sublattice_positions_.size() * sizeof(Eigen::Vector3d);
-        return spin_storage + dimer_storage + geometry_storage;
-    }
-    
-#ifdef HDF5_ENABLED
-    /**
-     * Save correlation data to HDF5 file
-     * 
-     * Data layout:
-     * - spin_corr_sum: [n_cell_displacements × n_sublattice_pairs × 6] flattened
-     * - dimer_corr_sum: [n_cell_displacements × n_bond_type_pairs] flattened
-     * 
-     * Sublattice pair (i,j) with i≤j maps to index: i*(2*n_sub - i - 1)/2 + j
-     * Spin component (α,β) with α≤β: xx=0, xy=1, xz=2, yy=3, yz=4, zz=5
-     */
-    void save_hdf5(const string& filename, const string& group_name = "/correlations") const;
-#endif
-    
-    /**
-     * Save spin structure factor to text file for a grid of q-points
-     * 
-     * @param filename      Output file path
-     * @param q1_range      Range in reciprocal lattice units for q1 (min, max)
-     * @param q2_range      Range in reciprocal lattice units for q2 (min, max)
-     * @param q3_range      Range in reciprocal lattice units for q3 (min, max)
-     * @param n_q           Number of q-points per dimension
-     * @param b1, b2, b3    Reciprocal lattice vectors
-     * @param connected     Whether to compute connected correlator
-     */
-    void save_structure_factor_grid(
-        const string& filename,
-        pair<double, double> q1_range,
-        pair<double, double> q2_range,
-        pair<double, double> q3_range,
-        size_t n_q1, size_t n_q2, size_t n_q3,
-        const Eigen::Vector3d& b1,
-        const Eigen::Vector3d& b2,
-        const Eigen::Vector3d& b3,
-        bool connected = true) const 
-;
-    
-    /**
-     * MPI reduce: gather accumulators from all ranks and merge
-     * After this call, rank 0 has the combined accumulator
-     * 
-     * @param comm  MPI communicator
-     * @return Combined accumulator (valid on rank 0 only)
-     */
-    void mpi_reduce(MPI_Comm comm = MPI_COMM_WORLD);
 };
 
 /**
@@ -510,8 +154,17 @@ public:
     vector<size_t>             bi_flat_offset;
     vector<size_t>             bi_flat_partner;
     vector<double>             bi_flat_J;
-    vector<uint8_t>            bi_flat_needs_twist;
+    vector<uint8_t>            bi_flat_needs_twist;   // wrapped bond of an SO(3) lattice
     vector<array<int8_t, 3>>   bi_flat_wrap;
+    // Twisted boundaries are folded into the bond matrices: bi_flat_J holds
+    // the effective matrix (J0 M(w) for the forward entry of a bond,
+    // (J0 M(w))^T for its reverse entry, M(w) the product of twist
+    // rotations crossed by the bond) and bi_flat_J0 the untwisted one.
+    // refresh_twisted_bonds() recomputes the wrapped entries whenever a
+    // twist angle changes, so the hot kernels never branch on twists and
+    // the local field is the exact gradient of the energy.
+    vector<double>             bi_flat_J0;
+    vector<uint8_t>            bi_flat_forward;
     size_t                     bi_flat_D2 = 0;   // = spin_dim * spin_dim, cached
 
     // ------------------------------------------------------------------
@@ -542,6 +195,7 @@ public:
     array<SpinVector, 3> rotation_axis;                  // Rotation axes
     array<double, 3> twist_angles;                       // Current twist angles (radians)
     vector<vector<array<int8_t, 3>>> bilinear_wrap_dir;  // Wrap direction per neighbor
+    vector<vector<uint8_t>> bilinear_forward;            // 1 = forward entry of the bond, 0 = reverse
     array<vector<size_t>, 3> boundary_sites_per_dim;     // Sites near boundaries
     array<size_t, 3> boundary_thickness;                 // Layers affected by twist
 
@@ -552,15 +206,31 @@ public:
     array<size_t, 3> twist_n_accept   = {0, 0, 0};
     static constexpr size_t twist_step_adapt_window = 50;
 
-    // Time-dependent field for molecular dynamics
-    array<SpinVector, 2> field_drive; // Two pulse components
+    // Time-dependent drive installed by set_pulse() for the member-state API
+    // (landau_lifshitz_flat, ode_system, integrate_geometric). The trajectory
+    // drivers take an explicit DriveSchedule instead. field_drive .. field_drive_width
+    // mirror the installed drive in the two-pulse layout uploaded by the GPU
+    // paths; only set_pulse() / clear_pulse() write them.
+    array<SpinVector, 2> field_drive; // Two pulse polarisations (spin frame)
     array<double, 2> t_pulse;         // Pulse center times
     double field_drive_amp;           // Pulse amplitude
     double field_drive_freq;          // Pulse frequency
     double field_drive_width;         // Pulse width (Gaussian)
+    classical_spin::dynamics::DriveSchedule active_drive;
 
     // Gilbert damping parameter for LLG dynamics
     double alpha_gilbert = 0.0;       // 0 = undamped (pure LL)
+
+    // Langevin bath temperature for stochastic LLG (k_B = 1). Used by the
+    // geometric integrators (spherical_midpoint, depondt) when > 0 together
+    // with alpha_gilbert > 0; see dynamics/spin_integrators.h for the
+    // fluctuation-dissipation-consistent noise amplitude.
+    double langevin_temperature = 0.0;
+
+    // Normalisation of the damped equation of motion: Landau-Lifshitz form
+    // (default, damping constant λ = alpha_gilbert) or Gilbert form (the same
+    // divided by 1 + α²); see dynamics/spin_integrators.h.
+    classical_spin::dynamics::DampingForm damping_form = classical_spin::dynamics::DampingForm::LandauLifshitz;
 
     // ------------------------------------------------------------------
     // Persistent scratch buffers for cluster-MC sweeps.
@@ -580,6 +250,68 @@ public:
     mutable vector<int>     uf_size;              // Union-Find subtree size
     mutable vector<uint8_t> uf_forbid_flip;       // SW: ghost-bonded clusters
     mutable vector<uint8_t> uf_flip_root;         // SW: per-root flip flag
+    mutable vector<size_t>  cluster_members_buf;  // members of the current cluster
+
+    // True iff some twist matrix differs from the identity. Twisted-bond
+    // cold paths are taken only when this is set; keep it in sync through
+    // sync_twist_state() whenever twist_matrices change.
+    bool twist_active = false;
+
+    // Cached result of cluster_embedding_is_exact() (-1 = unknown).
+    mutable int8_t cluster_exact_cache = -1;
+
+    // onsite_scalar[i] = 1 when S^T A_i S is constant on the sphere (A_i's
+    // symmetric part is a multiple of the identity). Such terms exert no
+    // torque; the hot kernels skip them. Rebuilt by build_flat_bilinear_tables
+    // (call refresh_onsite_flags() after editing onsite_interaction directly).
+    vector<uint8_t> onsite_scalar;
+
+    void refresh_onsite_flags() {
+        onsite_scalar.assign(lattice_size, 1);
+        for (size_t i = 0; i < lattice_size; ++i) onsite_scalar[i] = onsite_is_scalar(i) ? 1 : 0;
+        cluster_exact_cache = -1;
+    }
+
+    void sync_twist_state() {
+        cluster_exact_cache = -1;
+        twist_active = false;
+        if (spin_dim == 3)
+            for (size_t d = 0; d < 3; ++d)
+                if (!twist_matrices[d].isIdentity(1e-15)) twist_active = true;
+        refresh_twisted_bonds();
+    }
+
+    /// M(w) = R_2^{w_2} R_1^{w_1} R_0^{w_0} (R^{-1} = R^T): the rotation a
+    /// partner spin picks up when the bond crosses the boundaries w (|w_d| > 1
+    /// for bonds longer than the lattice extent along d).
+    Eigen::Matrix3d twist_product(const array<int8_t, 3>& wrap) const {
+        Eigen::Matrix3d M = Eigen::Matrix3d::Identity();
+        for (size_t d = 0; d < 3; ++d) {
+            if (wrap[d] == 0) continue;
+            const Eigen::Matrix3d R = twist_matrices[d].topLeftCorner<3, 3>();
+            const Eigen::Matrix3d Rw = (wrap[d] > 0) ? R : Eigen::Matrix3d(R.transpose());
+            for (int n = 0; n < std::abs(int(wrap[d])); ++n) M = Rw * M;
+        }
+        return M;
+    }
+
+    /// Recompute the effective matrices of all wrapped bonds from J0 and
+    /// the current twists. O(#wrapped bonds).
+    void refresh_twisted_bonds() {
+        if (spin_dim != 3 || bi_flat_J0.empty()) return;
+        for (size_t k = 0; k < bi_flat_partner.size(); ++k) {
+            if (!bi_flat_needs_twist[k]) continue;
+            const Eigen::Map<const Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> J0(&bi_flat_J0[9 * k]);
+            Eigen::Map<Eigen::Matrix<double, 3, 3, Eigen::RowMajor>> J(&bi_flat_J[9 * k]);
+            if (bi_flat_forward[k]) {
+                J = J0 * twist_product(bi_flat_wrap[k]);
+            } else {
+                const array<int8_t, 3>& w = bi_flat_wrap[k];
+                const array<int8_t, 3> w_fwd = {int8_t(-w[0]), int8_t(-w[1]), int8_t(-w[2])};
+                J = twist_product(w_fwd).transpose() * J0;
+            }
+        }
+    }
 
     /**
      * Check if lattice is a pyrochlore type (pyrochlore or pyrochlore_non_kramer)
@@ -612,6 +344,9 @@ public:
         if (!(spin_l > 0.0f) || !std::isfinite(spin_l))
             throw std::invalid_argument("Lattice: spin_length must be positive and finite");
         uc.validate();
+        // 8-component spins of a Gell-Mann-bracket cell are qutrit pure states
+        // (CP^2); see set_su3_mc_manifold.
+        su3_cp2 = (uc.N == 8 && uc.poisson_bracket == 2.0);
         lattice_size = N_atoms * dim1 * dim2 * dim3;
         
         // Initialize arrays
@@ -624,6 +359,7 @@ public:
         bilinear_partners.resize(lattice_size);
         trilinear_partners.resize(lattice_size);
         bilinear_wrap_dir.resize(lattice_size);
+        bilinear_forward.resize(lattice_size);
         sublattice_frames.resize(N_atoms);
         
         // Copy sublattice frames from unit cell
@@ -649,9 +385,10 @@ public:
         field_drive_amp = 0.0;
         field_drive_freq = 0.0;
         field_drive_width = 1.0;
+        active_drive = classical_spin::dynamics::DriveSchedule(N_atoms, spin_dim);
 
-        // Initialize random seed
-        seed_lehman(chrono::system_clock::now().time_since_epoch().count() * 2 + 1);
+        // The RNG is seeded once per process (config key `seed`, see
+        // spin_solver.cpp); constructing a lattice must not reseed it.
 
         // Compute boundary thickness (max neighbor offset in each dimension)
         boundary_thickness = {0, 0, 0};
@@ -764,8 +501,9 @@ public:
                         pos += k * unit_cell.lattice_vectors[2];
                         site_positions[site_idx] = pos;
 
-                        // Initialize spin randomly on sphere
-                        spins[site_idx] = gen_random_spin(spin_length);
+                        // Uniformly random initial state (sphere or CP^2)
+                        spins[site_idx].resize(spin_dim);
+                        random_state_into(spins[site_idx].data());
 
                         // Copy field from unit cell
                         field[site_idx] = unit_cell.field[atom];
@@ -792,11 +530,21 @@ public:
                             }
                             
                             size_t partner_idx = flatten_index(pi, pj, pk, bi.partner);
-                            
+
+                            // A bond onto the site's own periodic image (lattice
+                            // extent 1 along a bonded direction) is the single-ion
+                            // term S^T J S: fold it into the on-site matrix so the
+                            // energy, ΔE, local field and dynamics all count it once.
+                            if (partner_idx == site_idx) {
+                                onsite_interaction[site_idx] += 0.5 * (bi.interaction + bi.interaction.transpose());
+                                continue;
+                            }
+
                             // Add forward interaction: site_idx -> partner_idx with J
                             bilinear_interaction[site_idx].push_back(bi.interaction);
                             bilinear_partners[site_idx].push_back(partner_idx);
                             bilinear_wrap_dir[site_idx].push_back(wrap);
+                            bilinear_forward[site_idx].push_back(1);
                             
                             // Add reverse interaction: partner_idx -> site_idx with J^T
                             array<int8_t, 3> wrap_reverse = {
@@ -807,6 +555,7 @@ public:
                             bilinear_interaction[partner_idx].push_back(bi.interaction.transpose());
                             bilinear_partners[partner_idx].push_back(site_idx);
                             bilinear_wrap_dir[partner_idx].push_back(wrap_reverse);
+                            bilinear_forward[partner_idx].push_back(0);
                         }
 
                         // Build trilinear interactions (forward and two permutations)
@@ -823,6 +572,13 @@ public:
                                                                k + tri.offset2[2], 
                                                                tri.partner2);
                             
+                            if (p1 == site_idx || p2 == site_idx || p1 == p2) {
+                                throw std::invalid_argument(
+                                    "Lattice: trilinear coupling maps two of its sites onto the "
+                                    "same lattice site; enlarge the lattice along the coupled "
+                                    "direction(s)");
+                            }
+
                             // Add forward interaction: T[i,j,k] with (site_idx, p1, p2)
                             trilinear_interaction[site_idx].push_back(tri.interaction);
                             trilinear_partners[site_idx].push_back({p1, p2});
@@ -872,6 +628,7 @@ public:
      * a 32x32x1 honeycomb with spin_dim=3 (negligible).
      */
     void build_flat_bilinear_tables() {
+        cluster_exact_cache = -1;
         bi_flat_D2 = spin_dim * spin_dim;
 
         bi_flat_offset.assign(lattice_size + 1, 0);
@@ -884,6 +641,7 @@ public:
         bi_flat_J.assign(total_bonds * bi_flat_D2, 0.0);
         bi_flat_needs_twist.assign(total_bonds, 0);
         bi_flat_wrap.assign(total_bonds, std::array<int8_t, 3>{0, 0, 0});
+        bi_flat_forward.assign(total_bonds, 1);
 
         for (size_t i = 0; i < lattice_size; ++i) {
             const size_t base = bi_flat_offset[i];
@@ -902,10 +660,16 @@ public:
 
                 const auto& wrap = bilinear_wrap_dir[i][n];
                 bi_flat_wrap[k] = wrap;
+                if (n < bilinear_forward[i].size()) bi_flat_forward[k] = bilinear_forward[i][n];
+                // Twists are SO(3) rotations: only spin_dim == 3 bonds can carry one.
                 bi_flat_needs_twist[k] =
-                    (wrap[0] != 0 || wrap[1] != 0 || wrap[2] != 0) ? uint8_t(1) : uint8_t(0);
+                    (spin_dim == 3 && (wrap[0] != 0 || wrap[1] != 0 || wrap[2] != 0))
+                        ? uint8_t(1) : uint8_t(0);
             }
         }
+        bi_flat_J0 = bi_flat_J;
+        refresh_twisted_bonds();
+        refresh_onsite_flags();
     }
 
     /**
@@ -1034,6 +798,8 @@ public:
           bi_flat_J(other.bi_flat_J),
           bi_flat_needs_twist(other.bi_flat_needs_twist),
           bi_flat_wrap(other.bi_flat_wrap),
+          bi_flat_J0(other.bi_flat_J0),
+          bi_flat_forward(other.bi_flat_forward),
           bi_flat_D2(other.bi_flat_D2),
           color_of_site(other.color_of_site),
           sites_by_color_csr_off(other.sites_by_color_csr_off),
@@ -1043,6 +809,7 @@ public:
           rotation_axis(other.rotation_axis),
           twist_angles(other.twist_angles),
           bilinear_wrap_dir(other.bilinear_wrap_dir),
+          bilinear_forward(other.bilinear_forward),
           boundary_sites_per_dim(other.boundary_sites_per_dim),
           boundary_thickness(other.boundary_thickness),
           field_drive(other.field_drive),
@@ -1050,7 +817,15 @@ public:
           field_drive_amp(other.field_drive_amp),
           field_drive_freq(other.field_drive_freq),
           field_drive_width(other.field_drive_width),
-          alpha_gilbert(other.alpha_gilbert)
+          active_drive(other.active_drive),
+          alpha_gilbert(other.alpha_gilbert),
+          langevin_temperature(other.langevin_temperature),
+          damping_form(other.damping_form),
+          twist_active(other.twist_active),
+          onsite_scalar(other.onsite_scalar),
+          local_update(other.local_update),
+          parallel_sweep_min_sites(other.parallel_sweep_min_sites),
+          su3_cp2(other.su3_cp2)
     {}
 
     // ============================================================
@@ -1114,45 +889,40 @@ public:
      * per proposed move.
      */
     void gen_random_spin_into(double* out, float spin_l) const {
-        if (spin_dim == 3) {
-            // Marsaglia (1972) method for uniform sampling on the
-            // 2-sphere: rejection-sample u1, u2 uniformly in the
-            // unit disk, then map to the sphere algebraically.
-            //
-            //   x = 2*u1 * sqrt(1 - s)
-            //   y = 2*u2 * sqrt(1 - s)
-            //   z = 1 - 2*s,    where s = u1^2 + u2^2 < 1
-            //
-            // Acceptance probability is pi/4 ~ 0.785, so on average
-            // 1.27 rejection iterations per call. This replaces the
-            // cos+sin+sqrt formulation: same distribution, same
-            // 2-RNG-calls-per-accept budget, but no transcendental
-            // calls. On the Metropolis hot loop this is a few ns
-            // per proposed move (~ 5-10% of the per-site work).
-            double u1, u2, s;
-            do {
-                u1 = 2.0 * random_double_lehman(0.0, 1.0) - 1.0;
-                u2 = 2.0 * random_double_lehman(0.0, 1.0) - 1.0;
-                s  = u1 * u1 + u2 * u2;
-            } while (s >= 1.0);
-            const double factor = 2.0 * std::sqrt(1.0 - s);
-            out[0] = double(spin_l) * factor * u1;
-            out[1] = double(spin_l) * factor * u2;
-            out[2] = double(spin_l) * (1.0 - 2.0 * s);
-            return;
+        random_point_on_sphere(out, spin_dim, double(spin_l));
+    }
+
+    /// Uniformly random local state: uniform on the sphere |S| = spin_length,
+    /// or a Haar-random pure state on CP^2 (su3_cp2).
+    void random_state_into(double* out) const {
+        if (su3_cp2) classical_spin::su3::random_cp2(out);
+        else random_point_on_sphere(out, spin_dim, double(spin_length));
+    }
+
+    /**
+     * Symmetric single-site proposal shared by the serial and coloured
+     * Metropolis sweeps: a uniformly random state, or a small move of width
+     * sigma — S + sigma u renormalised (u uniform with |u| = spin_length) on
+     * the sphere, psi + sigma z on CP^2 (classical_spin::su3::propose_cp2).
+     * Returns false only in the measure-zero case S + sigma u = 0.
+     */
+    inline bool propose_spin(const double* old_spin, bool gaussian, double sigma, double* out) const {
+        if (su3_cp2) {
+            if (gaussian) classical_spin::su3::propose_cp2(old_spin, sigma, out);
+            else classical_spin::su3::random_cp2(out);
+            return true;
         }
-        // General n-sphere via gaussian-on-sphere fallback (rejection of
-        // near-zero norms to avoid biasing). spin_dim should be small.
+        gen_random_spin_into(out, spin_length);
+        if (!gaussian) return true;
         double sum_sq = 0.0;
-        do {
-            sum_sq = 0.0;
-            for (size_t i = 0; i < spin_dim; ++i) {
-                out[i] = random_double_lehman(-1.0, 1.0);
-                sum_sq += out[i] * out[i];
-            }
-        } while (sum_sq < 1e-20);
-        const double inv_norm = double(spin_l) / std::sqrt(sum_sq);
-        for (size_t i = 0; i < spin_dim; ++i) out[i] *= inv_norm;
+        for (size_t d = 0; d < spin_dim; ++d) {
+            out[d] = old_spin[d] + sigma * out[d];
+            sum_sq += out[d] * out[d];
+        }
+        if (sum_sq < 1e-20) return false;
+        const double inv_norm = double(spin_length) / std::sqrt(sum_sq);
+        for (size_t d = 0; d < spin_dim; ++d) out[d] *= inv_norm;
+        return true;
     }
 
     /**
@@ -1186,22 +956,6 @@ public:
     }
 
     /**
-     * Apply twist matrix to partner spin crossing boundary
-     */
-    inline SpinVector apply_twist_to_partner_spin(const SpinVector& partner_spin,
-                                                   const array<int8_t, 3>& wrap) const {
-        SpinVector result = partner_spin;
-        for (size_t d = 0; d < 3; ++d) {
-            if (wrap[d] == +1) {
-                result = twist_matrices[d] * result;
-            } else if (wrap[d] == -1) {
-                result = twist_matrices[d].transpose() * result;
-            }
-        }
-        return result;
-    }
-
-    /**
      * Set twist rotation axes
      */
     void set_twist_axes(const array<SpinVector, 3>& axes) {
@@ -1211,6 +965,7 @@ public:
             twist_angles[d] = 0.0;
             twist_matrices[d] = rotation_from_axis_angle(rotation_axis[d], 0.0);
         }
+        sync_twist_state();
     }
 
     /**
@@ -1245,34 +1000,12 @@ public:
      * Compute energy of a single site
      */
     double site_energy(const SpinVector& spin_here, size_t site_index) const {
-        double E = 0.0;
-        
-        // Zeeman energy: -B · S
-        E -= spin_here.dot(field[site_index]);
-        
-        // On-site anisotropy: S^T A S
-        E += spin_here.dot(onsite_interaction[site_index] * spin_here);
-        
-        // Bilinear interactions: S_i^T J S_j
-        size_t n_bi = bilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_bi; ++n) {
-            size_t partner = bilinear_partners[site_index][n];
-            SpinVector partner_spin = apply_twist_to_partner_spin(
-                spins[partner], bilinear_wrap_dir[site_index][n]);
-            E += spin_here.dot(bilinear_interaction[site_index][n] * partner_spin);
-        }
-        
-        // Trilinear interactions: contract(T, S_i, S_j, S_k)
-        size_t n_tri = trilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_tri; ++n) {
-            size_t p1 = trilinear_partners[site_index][n][0];
-            size_t p2 = trilinear_partners[site_index][n][1];
-            E += contract_trilinear(trilinear_interaction[site_index][n],
-                                   spin_here, 
-                                   spins[p1], 
-                                   spins[p2]);
-        }
-        
+        // -B·S + S^T A S + S·(Σ J_eff S_j + trilinear): every term involving
+        // the site, each counted once from this site's side.
+        double g[MAX_SPIN_DIM];
+        linear_field(site_index, spins_view(), g);
+        double E = onsite_energy(site_index, spin_here.data());
+        for (size_t d = 0; d < spin_dim; ++d) E += spin_here(d) * g[d];
         return E;
     }
 
@@ -1281,675 +1014,420 @@ public:
      */
     double site_energy_diff(const SpinVector& new_spin, const SpinVector& old_spin, 
                            size_t site_index) const {
-        SpinVector delta = new_spin - old_spin;
-        double dE = 0.0;
-        
-        // Zeeman
-        dE -= delta.dot(field[site_index]);
-        
-        // On-site
-        dE += new_spin.dot(onsite_interaction[site_index] * new_spin) 
-            - old_spin.dot(onsite_interaction[site_index] * old_spin);
-        
-        // Bilinear
-        size_t n_bi = bilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_bi; ++n) {
-            size_t partner = bilinear_partners[site_index][n];
-            SpinVector partner_spin = apply_twist_to_partner_spin(
-                spins[partner], bilinear_wrap_dir[site_index][n]);
-            dE += delta.dot(bilinear_interaction[site_index][n] * partner_spin);
+        return site_energy_diff_flat(new_spin.data(), old_spin.data(), site_index);
+    }
+
+    // ------------------------------------------------------------------
+    // Local-field kernel layer.
+    //
+    // Every local quantity — Metropolis ΔE, the overrelaxation axis, the
+    // T = 0 quench, the LLG right-hand side and the total energy — is built
+    // from the same two primitives below, so a coupling is either right
+    // everywhere or wrong everywhere (previously five hand-copied loops had
+    // drifted apart: the Eigen `get_local_field` used an ad-hoc trilinear
+    // term, and the twisted-bond branches overran 3-element buffers for
+    // spin_dim > 3).
+    //
+    // `spin_of(j)` returns a pointer to the spin_dim components of site j,
+    // so the kernels serve both the live configuration (SpinsView) and the
+    // flat ODE state vectors (FlatView).
+    // ------------------------------------------------------------------
+    static constexpr size_t MAX_SPIN_DIM = 16;
+
+    struct SpinsView {
+        const SpinConfig& s;
+        const double* operator()(size_t j) const { return s[j].data(); }
+    };
+    struct FlatView {
+        const double* x;
+        size_t dim;
+        const double* operator()(size_t j) const { return x + j * dim; }
+    };
+    SpinsView spins_view() const { return SpinsView{spins}; }
+    FlatView flat_view(const double* x) const { return FlatView{x, spin_dim}; }
+
+    /**
+     * H_out += Σ_n J_n S_{p(n)} + Σ_t T_t : (S_{p1(t)} ⊗ S_{p2(t)}),
+     * the gradient ∂E/∂S_i of every term LINEAR in S_i (bilinear exchange
+     * with twists folded into the effective bond matrices, and trilinear
+     * couplings). Zeeman (-B) and the quadratic on-site term (2 A S_i) are
+     * added by the callers that need them.
+     */
+    // The kernels below are written once with a compile-time spin dimension
+    // DC (DC = 0: runtime spin_dim); the public entry points dispatch to the
+    // DC = 3 (SO(3)) and DC = 8 (SU(3)) instantiations so the hot loops are
+    // fully unrolled for the production cases.
+    template<int DC, typename SpinOf>
+    inline void accumulate_exchange_field_d(size_t site, const SpinOf& spin_of,
+                                            double* __restrict H_out) const {
+        const size_t D = (DC > 0) ? size_t(DC) : spin_dim;
+        const size_t D2 = D * D;
+        const size_t bi_end = bi_flat_offset[site + 1];
+        for (size_t k = bi_flat_offset[site]; k < bi_end; ++k) {
+            const double* __restrict P = spin_of(bi_flat_partner[k]);
+            const double* __restrict J = &bi_flat_J[k * D2];
+            for (size_t a = 0; a < D; ++a) {
+                double row = 0.0;
+                for (size_t b = 0; b < D; ++b) row += J[a * D + b] * P[b];
+                H_out[a] += row;
+            }
         }
-        
-        // Trilinear
-        size_t n_tri = trilinear_partners[site_index].size();
+        const size_t n_tri = trilinear_partners[site].size();
         for (size_t n = 0; n < n_tri; ++n) {
-            size_t p1 = trilinear_partners[site_index][n][0];
-            size_t p2 = trilinear_partners[site_index][n][1];
-            dE += contract_trilinear(trilinear_interaction[site_index][n],
-                                    delta,
-                                    spins[p1],
-                                    spins[p2]);
+            const double* S_j = spin_of(trilinear_partners[site][n][0]);
+            const double* S_k = spin_of(trilinear_partners[site][n][1]);
+            const auto& T = trilinear_interaction[site][n];
+            for (size_t a = 0; a < D; ++a) {
+                const auto& Ta = T[a];
+                double acc = 0.0;
+                for (size_t b = 0; b < D; ++b) {
+                    double row = 0.0;
+                    for (size_t c = 0; c < D; ++c) row += Ta(b, c) * S_k[c];
+                    acc += S_j[b] * row;
+                }
+                H_out[a] += acc;
+            }
         }
-        
-        return dE;
+    }
+
+    template<typename SpinOf>
+    inline void accumulate_exchange_field(size_t site, const SpinOf& spin_of,
+                                          double* __restrict H_out) const {
+        switch (spin_dim) {
+            case 3:  accumulate_exchange_field_d<3>(site, spin_of, H_out); break;
+            case 8:  accumulate_exchange_field_d<8>(site, spin_of, H_out); break;
+            default: accumulate_exchange_field_d<0>(site, spin_of, H_out); break;
+        }
+    }
+
+    /// g = -B_i + Σ J S_j + trilinear: the S_i-independent part of ∂E/∂S_i.
+    template<int DC, typename SpinOf>
+    inline void linear_field_d(size_t site, const SpinOf& spin_of, double* g) const {
+        const size_t D = (DC > 0) ? size_t(DC) : spin_dim;
+        const double* B = field[site].data();
+        for (size_t d = 0; d < D; ++d) g[d] = -B[d];
+        accumulate_exchange_field_d<DC>(site, spin_of, g);
+    }
+
+    template<typename SpinOf>
+    inline void linear_field(size_t site, const SpinOf& spin_of, double* g) const {
+        switch (spin_dim) {
+            case 3:  linear_field_d<3>(site, spin_of, g); break;
+            case 8:  linear_field_d<8>(site, spin_of, g); break;
+            default: linear_field_d<0>(site, spin_of, g); break;
+        }
+    }
+
+    /// S^T A S for the on-site matrix of `site`.
+    template<int DC>
+    inline double onsite_energy_d(size_t site, const double* S) const {
+        const size_t D = (DC > 0) ? size_t(DC) : spin_dim;
+        const double* A = onsite_interaction[site].data();  // column-major
+        double e = 0.0;
+        for (size_t b = 0; b < D; ++b) {
+            double col = 0.0;
+            for (size_t a = 0; a < D; ++a) col += S[a] * A[b * D + a];
+            e += col * S[b];
+        }
+        return e;
+    }
+
+    inline double onsite_energy(size_t site, const double* S) const {
+        switch (spin_dim) {
+            case 3:  return onsite_energy_d<3>(site, S);
+            case 8:  return onsite_energy_d<8>(site, S);
+            default: return onsite_energy_d<0>(site, S);
+        }
     }
 
     /**
-     * Zero-allocation Δenergy for a proposed Metropolis move.
-     *
-     * `new_spin_buf` and `old_spin_buf` are raw double pointers (typically
-     * stack buffers in the Metropolis hot loop and `spins[site].data()`).
-     * Avoids constructing two Eigen::VectorXd temporaries (heap allocation +
-     * Eigen expression-template overhead) per proposed move, which is the
-     * single biggest CPU win for a Metropolis sweep on small spin_dim.
-     *
-     * Equivalent to site_energy_diff(new, old, site).
+     * True when S^T A S is constant on the sphere, i.e. the symmetric part
+     * of the on-site matrix is a multiple of the identity (this includes
+     * A = 0). Such terms exert no torque and are skipped by overrelaxation
+     * and the quench.
      */
+    inline bool onsite_is_scalar(size_t site) const {
+        const auto& A = onsite_interaction[site];
+        double diag_mean = 0.0, scale = 0.0;
+        for (size_t a = 0; a < spin_dim; ++a) diag_mean += A(a, a);
+        diag_mean /= double(spin_dim);
+        for (size_t a = 0; a < spin_dim; ++a)
+            for (size_t b = 0; b < spin_dim; ++b) scale = std::max(scale, std::abs(A(a, b)));
+        const double tol = 1e-13 * std::max(scale, 1.0);
+        for (size_t a = 0; a < spin_dim; ++a) {
+            if (std::abs(A(a, a) - diag_mean) > tol) return false;
+            for (size_t b = a + 1; b < spin_dim; ++b)
+                if (std::abs(A(a, b) + A(b, a)) > 2.0 * tol) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Exact minimiser of e(S) = S^T A S + g^T S on the sphere |S| = s.
+     *
+     * This is the trust-region subproblem. With A_sym = Q diag(a) Q^T and
+     * c = Q^T g, stationary points are S = -Q (A_sym + λ)^{-1} c / 2 with
+     *     Σ_k c_k² / (4 (a_k + λ)²) = s²,
+     * and the global minimum is the root with λ ≥ -a_min (A_sym + λ PSD).
+     * The secular equation is solved in δ = λ + a_min ∈ (0, |c|/(2s)],
+     * where d_k = (a_k - a_min) + δ carries no cancellation even when |g| is
+     * far below the scale of A (φ(δ) = Σ c_k²/(4 d_k²) - s² decreases
+     * monotonically and is <= 0 at the upper end). In the "hard case" (no
+     * weight of g on the lowest eigenspace, and the remaining components
+     * fit inside the sphere) δ = 0 and the leftover norm goes into the
+     * a_min eigenspace, oriented along the current spin `S_cur`.
+     */
+    template<int N, typename Mat>
+    static void minimize_quadratic_on_sphere_impl(const Mat& A, const double* g, double s,
+                                                  const double* S_cur, double* S_out, size_t n) {
+        using Vec = Eigen::Matrix<double, N, 1>;
+        const Mat A_sym = 0.5 * (A + A.transpose());
+        Eigen::SelfAdjointEigenSolver<Mat> es(A_sym);
+        const Vec a = es.eigenvalues();                          // ascending
+        const Mat& Q = es.eigenvectors();
+        const Vec c = Q.transpose() * Eigen::Map<const Vec>(g, n);
+        const Vec cur = Q.transpose() * Eigen::Map<const Vec>(S_cur, n);
+        const double a_min = a(0);
+        const double deg_tol = 1e-12 * std::max({std::abs(a_min), std::abs(a(n - 1)), 1e-300});
+        double c_low2 = 0.0, c_norm2 = 0.0, rest2 = 0.0;
+        for (size_t k = 0; k < n; ++k) {
+            const double gap = a(k) - a_min;
+            c_norm2 += c(k) * c(k);
+            if (gap <= deg_tol) c_low2 += c(k) * c(k);
+            else rest2 += (c(k) / (2.0 * gap)) * (c(k) / (2.0 * gap));
+        }
+        Vec y(n);
+        if (c_low2 <= 1e-28 * c_norm2 && rest2 <= s * s) {
+            // Hard case: δ = 0.
+            double proj2 = 0.0;
+            for (size_t k = 0; k < n; ++k) {
+                const double gap = a(k) - a_min;
+                y(k) = (gap <= deg_tol) ? 0.0 : -c(k) / (2.0 * gap);
+                if (gap <= deg_tol) proj2 += cur(k) * cur(k);
+            }
+            const double tau = std::sqrt(std::max(0.0, s * s - rest2));
+            for (size_t k = 0; k < n; ++k) {
+                if (a(k) - a_min > deg_tol) continue;
+                y(k) = (proj2 > 1e-30) ? tau * cur(k) / std::sqrt(proj2) : (k == 0 ? tau : 0.0);
+            }
+        } else {
+            auto d_of = [&](size_t k, double delta) { return (a(k) - a_min) + delta; };
+            auto phi = [&](double delta) {
+                double sum = 0.0;
+                for (size_t k = 0; k < n; ++k) {
+                    const double d = d_of(k, delta);
+                    sum += c(k) * c(k) / (4.0 * d * d);
+                }
+                return sum - s * s;
+            };
+            double lo = 0.0, hi = std::sqrt(c_norm2) / (2.0 * s);
+            double delta = hi;
+            for (int it = 0; it < 200; ++it) {
+                const double f = phi(delta);
+                if (std::abs(f) <= 1e-15 * s * s) break;
+                if (f > 0.0) lo = delta; else hi = delta;
+                if (hi - lo <= 1e-16 * hi) break;
+                double df = 0.0;
+                for (size_t k = 0; k < n; ++k) {
+                    const double d = d_of(k, delta);
+                    df -= c(k) * c(k) / (2.0 * d * d * d);
+                }
+                double next = (df < 0.0) ? delta - f / df : 0.0;
+                if (!(next > lo && next < hi))
+                    next = (lo > 0.0) ? std::sqrt(lo * hi) : 0.5 * hi;  // safeguarded bisection
+                delta = next;
+            }
+            for (size_t k = 0; k < n; ++k) y(k) = -c(k) / (2.0 * d_of(k, delta));
+        }
+        const double yn = y.norm();
+        if (yn > 0.0) y *= s / yn;  // remove residual root-finding error
+        Eigen::Map<Vec>(S_out, n) = Q * y;
+    }
+
+    static void minimize_quadratic_on_sphere(const Eigen::MatrixXd& A, const double* g,
+                                             double s, const double* S_cur, double* S_out,
+                                             size_t n) {
+        if (n == 3) {
+            const Eigen::Matrix3d A3 = A.topLeftCorner<3, 3>();
+            minimize_quadratic_on_sphere_impl<3>(A3, g, s, S_cur, S_out, 3);
+        } else {
+            minimize_quadratic_on_sphere_impl<Eigen::Dynamic>(A, g, s, S_cur, S_out, n);
+        }
+    }
+
+    /**
+     * Zero-allocation Δenergy for a proposed single-site move.
+     *
+     * `new_spin_buf` / `old_spin_buf` are raw pointers (stack buffers in
+     * the Metropolis loop and `spins[site].data()`). Exact for every term:
+     * ΔE = δ·g + (new^T A new - old^T A old) with g the linear field.
+     */
+    template<int DC>
+    inline double site_energy_diff_d(const double* __restrict new_spin_buf,
+                                     const double* __restrict old_spin_buf,
+                                     size_t site_index) const {
+        const size_t D = (DC > 0) ? size_t(DC) : spin_dim;
+        double g[MAX_SPIN_DIM];
+        linear_field_d<DC>(site_index, spins_view(), g);
+        double dE = 0.0;
+        for (size_t d = 0; d < D; ++d) dE += (new_spin_buf[d] - old_spin_buf[d]) * g[d];
+        return dE + onsite_energy_d<DC>(site_index, new_spin_buf)
+                  - onsite_energy_d<DC>(site_index, old_spin_buf);
+    }
+
     double site_energy_diff_flat(const double* __restrict new_spin_buf,
                                  const double* __restrict old_spin_buf,
                                  size_t site_index) const {
-        // Stack scratch — spin_dim is at most 8 for SU(3); 16 leaves headroom.
-        constexpr size_t MAX_SPIN_DIM = 16;
-        double delta_buf[MAX_SPIN_DIM];
-        for (size_t d = 0; d < spin_dim; ++d) {
-            delta_buf[d] = new_spin_buf[d] - old_spin_buf[d];
+        switch (spin_dim) {
+            case 3:  return site_energy_diff_d<3>(new_spin_buf, old_spin_buf, site_index);
+            case 8:  return site_energy_diff_d<8>(new_spin_buf, old_spin_buf, site_index);
+            default: return site_energy_diff_d<0>(new_spin_buf, old_spin_buf, site_index);
         }
+    }
 
-        double dE = 0.0;
+    /**
+     * Total energy of a configuration accessed through `spin_of`:
+     * Zeeman + on-site per site, each bilinear bond once (partner > i),
+     * each trilinear triple once (both partners > i). Self-bonds never
+     * reach the bond tables (they are folded into the on-site term at
+     * construction), so the partner > i rule is exact.
+     */
+    template<typename SpinOf>
+    double total_energy_impl(const SpinOf& spin_of) const {
+        const size_t D = spin_dim;
+        double E = 0.0;
+        for (size_t i = 0; i < lattice_size; ++i) {
+            const double* S_i = spin_of(i);
+            const double* B = field[i].data();
+            for (size_t d = 0; d < D; ++d) E -= B[d] * S_i[d];
+            E += onsite_energy(i, S_i);
 
-        // Zeeman: -delta · B
-        const double* B = field[site_index].data();
-        for (size_t d = 0; d < spin_dim; ++d) dE -= delta_buf[d] * B[d];
-
-        // On-site: new^T A new - old^T A old
-        const auto& A = onsite_interaction[site_index];
-        for (size_t a = 0; a < spin_dim; ++a) {
-            double row_new = 0.0, row_old = 0.0;
-            for (size_t b = 0; b < spin_dim; ++b) {
-                row_new += A(a, b) * new_spin_buf[b];
-                row_old += A(a, b) * old_spin_buf[b];
-            }
-            dE += new_spin_buf[a] * row_new - old_spin_buf[a] * row_old;
-        }
-
-        // Bilinear: delta^T J S_partner.
-        //
-        // Hot path: read partners and J matrices straight from the flat
-        // SoA tables (built once in initialize()). This eliminates the
-        // two pointer indirections of vector<vector<Eigen::Matrix3d>>
-        // and lets each site's J matrices stream from L1 cache.
-        //
-        // The twist-BC branch is taken only at the lattice boundary AND
-        // only when twist angles are nonzero, so __builtin_expect drives
-        // the branch predictor toward the no-twist path.
-        const size_t bi_base = bi_flat_offset[site_index];
-        const size_t bi_end  = bi_flat_offset[site_index + 1];
-        const size_t D2      = bi_flat_D2;
-        for (size_t k = bi_base; k < bi_end; ++k) {
-            const size_t partner = bi_flat_partner[k];
-            const double* __restrict P = spins[partner].data();
-            const double* __restrict J = &bi_flat_J[k * D2];
-
-            if (__builtin_expect(bi_flat_needs_twist[k] != 0, 0)) {
-                // Cold path: apply twist transform to the partner spin.
-                double twist_buf[3] = {P[0], P[1], P[2]};
-                const auto& wrap = bi_flat_wrap[k];
-                for (size_t dim = 0; dim < 3; ++dim) {
-                    if (wrap[dim] == 0) continue;
-                    double tmp[3] = {0.0, 0.0, 0.0};
-                    if (wrap[dim] > 0) {
-                        for (size_t d = 0; d < 3; ++d) {
-                            tmp[d] = twist_matrices[dim](d, 0) * twist_buf[0]
-                                   + twist_matrices[dim](d, 1) * twist_buf[1]
-                                   + twist_matrices[dim](d, 2) * twist_buf[2];
-                        }
-                    } else {
-                        for (size_t d = 0; d < 3; ++d) {
-                            tmp[d] = twist_matrices[dim](0, d) * twist_buf[0]
-                                   + twist_matrices[dim](1, d) * twist_buf[1]
-                                   + twist_matrices[dim](2, d) * twist_buf[2];
-                        }
-                    }
-                    twist_buf[0] = tmp[0]; twist_buf[1] = tmp[1]; twist_buf[2] = tmp[2];
-                }
-                for (size_t a = 0; a < spin_dim; ++a) {
+            const size_t bi_end = bi_flat_offset[i + 1];
+            for (size_t k = bi_flat_offset[i]; k < bi_end; ++k) {
+                const size_t j = bi_flat_partner[k];
+                if (j <= i) continue;
+                const double* P = spin_of(j);
+                const double* J = &bi_flat_J[k * bi_flat_D2];
+                for (size_t a = 0; a < D; ++a) {
                     double row = 0.0;
-                    for (size_t b = 0; b < spin_dim; ++b)
-                        row += J[a * spin_dim + b] * twist_buf[b];
-                    dE += delta_buf[a] * row;
-                }
-            } else {
-                // Common case: tight matrix-vector multiply, all loads
-                // from contiguous memory. Auto-vectorizable.
-                for (size_t a = 0; a < spin_dim; ++a) {
-                    double row = 0.0;
-                    for (size_t b = 0; b < spin_dim; ++b)
-                        row += J[a * spin_dim + b] * P[b];
-                    dE += delta_buf[a] * row;
+                    for (size_t b = 0; b < D; ++b) row += J[a * D + b] * P[b];
+                    E += S_i[a] * row;
                 }
             }
-        }
 
-        // Trilinear: delta . (T : S_j ⊗ S_k)
-        const size_t n_tri = trilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_tri; ++n) {
-            const size_t p1 = trilinear_partners[site_index][n][0];
-            const size_t p2 = trilinear_partners[site_index][n][1];
-            const double* S_j = spins[p1].data();
-            const double* S_k = spins[p2].data();
-            const auto& T = trilinear_interaction[site_index][n];
-
-            // Cache S_j[b] * S_k[c] outer product (small spin_dim)
-            double S_jk[64]; // up to spin_dim=8
-            for (size_t b = 0; b < spin_dim; ++b) {
-                for (size_t c = 0; c < spin_dim; ++c) {
-                    S_jk[b * spin_dim + c] = S_j[b] * S_k[c];
-                }
-            }
-            for (size_t a = 0; a < spin_dim; ++a) {
-                double sum_a = 0.0;
-                for (size_t b = 0; b < spin_dim; ++b) {
-                    for (size_t c = 0; c < spin_dim; ++c) {
-                        sum_a += T[a](b, c) * S_jk[b * spin_dim + c];
+            const size_t n_tri = trilinear_partners[i].size();
+            for (size_t n = 0; n < n_tri; ++n) {
+                const size_t p1 = trilinear_partners[i][n][0];
+                const size_t p2 = trilinear_partners[i][n][1];
+                if (p1 <= i || p2 <= i) continue;
+                const double* S_j = spin_of(p1);
+                const double* S_k = spin_of(p2);
+                const auto& T = trilinear_interaction[i][n];
+                for (size_t a = 0; a < D; ++a) {
+                    double acc = 0.0;
+                    for (size_t b = 0; b < D; ++b) {
+                        double row = 0.0;
+                        for (size_t c = 0; c < D; ++c) row += T[a](b, c) * S_k[c];
+                        acc += S_j[b] * row;
                     }
+                    E += S_i[a] * acc;
                 }
-                dE += delta_buf[a] * sum_a;
             }
         }
-
-        return dE;
+        return E;
     }
 
     /**
      * Compute total energy of configuration
      */
     double total_energy(const SpinConfig& config) const {
-        double E = 0.0;
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            // Zeeman
-            E -= config[i].dot(field[i]);
-            
-            // On-site
-            E += config[i].dot(onsite_interaction[i] * config[i]);
-            
-            // Bilinear (count each pair once)
-            size_t n_bi = bilinear_partners[i].size();
-            for (size_t n = 0; n < n_bi; ++n) {
-                size_t partner = bilinear_partners[i][n];
-                if (partner > i) { // Avoid double counting
-                    SpinVector partner_spin = apply_twist_to_partner_spin(
-                        config[partner], bilinear_wrap_dir[i][n]);
-                    E += config[i].dot(bilinear_interaction[i][n] * partner_spin);
-                }
-            }
-            
-            // Trilinear (count each triple once)
-            size_t n_tri = trilinear_partners[i].size();
-            for (size_t n = 0; n < n_tri; ++n) {
-                size_t p1 = trilinear_partners[i][n][0];
-                size_t p2 = trilinear_partners[i][n][1];
-                if (p1 > i && p2 > i) { // Avoid double counting
-                    E += contract_trilinear(trilinear_interaction[i][n],
-                                           config[i],
-                                           config[p1],
-                                           config[p2]);
-                }
-            }
-        }
-        
-        return E;
+        return total_energy_impl(SpinsView{config});
     }
 
     /**
      * Total energy of current spin configuration (no-arg wrapper)
      */
     double total_energy() const {
-        return total_energy(spins);
+        return total_energy_impl(spins_view());
     }
 
     /**
      * Energy per site
      */
     double energy_density() const {
-        return total_energy(spins) / lattice_size;
+        return total_energy() / lattice_size;
     }
 
     /**
-     * Compute total energy directly from flat state array (zero-allocation version)
-     * Includes all interaction terms with proper double-counting avoidance
+     * Total energy directly from a flat state array (zero allocation).
      */
     double total_energy_flat(const double* state_flat) const {
-        double E = 0.0;
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            const double* S_i = &state_flat[i * spin_dim];
-            
-            // Zeeman: -B·S
-            for (size_t d = 0; d < spin_dim; ++d) {
-                E -= field[i](d) * S_i[d];
-            }
-            
-            // On-site: S^T A S
-            for (size_t d = 0; d < spin_dim; ++d) {
-                for (size_t d2 = 0; d2 < spin_dim; ++d2) {
-                    E += S_i[d] * onsite_interaction[i](d, d2) * S_i[d2];
-                }
-            }
-            
-            // Bilinear: S_i^T J S_j (count each pair once)
-            size_t n_bi = bilinear_partners[i].size();
-            for (size_t n = 0; n < n_bi; ++n) {
-                size_t partner = bilinear_partners[i][n];
-                if (partner > i) { // Avoid double counting
-                    const double* S_j = &state_flat[partner * spin_dim];
-                    
-                    // Apply twist if needed
-                    const auto& wrap = bilinear_wrap_dir[i][n];
-                    if (spin_dim == 3 && (wrap[0] != 0 || wrap[1] != 0 || wrap[2] != 0)) {
-                        double S_j_twisted[3];
-                        std::copy(S_j, S_j + 3, S_j_twisted);
-                        
-                        for (size_t d = 0; d < 3; ++d) {
-                            if (wrap[d] != 0) {
-                                double twisted[3] = {0, 0, 0};
-                                // For positive wrap, apply twist_matrices[d]
-                                // For negative wrap, apply transpose (inverse for rotations)
-                                if (wrap[d] > 0) {
-                                    for (size_t d2 = 0; d2 < 3; ++d2) {
-                                        twisted[d2] += twist_matrices[d](d2, 0) * S_j_twisted[0];
-                                        twisted[d2] += twist_matrices[d](d2, 1) * S_j_twisted[1];
-                                        twisted[d2] += twist_matrices[d](d2, 2) * S_j_twisted[2];
-                                    }
-                                } else {
-                                    // Apply transpose: R^T[d2, d3] = R[d3, d2]
-                                    for (size_t d2 = 0; d2 < 3; ++d2) {
-                                        twisted[d2] += twist_matrices[d](0, d2) * S_j_twisted[0];
-                                        twisted[d2] += twist_matrices[d](1, d2) * S_j_twisted[1];
-                                        twisted[d2] += twist_matrices[d](2, d2) * S_j_twisted[2];
-                                    }
-                                }
-                                std::copy(twisted, twisted + 3, S_j_twisted);
-                            }
-                        }
-                        
-                        // S_i^T * J * S_j_twisted
-                        for (size_t d = 0; d < spin_dim; ++d) {
-                            for (size_t d2 = 0; d2 < spin_dim; ++d2) {
-                                E += S_i[d] * bilinear_interaction[i][n](d, d2) * S_j_twisted[d2];
-                            }
-                        }
-                    } else {
-                        // No twist needed
-                        for (size_t d = 0; d < spin_dim; ++d) {
-                            for (size_t d2 = 0; d2 < spin_dim; ++d2) {
-                                E += S_i[d] * bilinear_interaction[i][n](d, d2) * S_j[d2];
-                            }
-                        }
-                    }
-                }
-            }
-            
-            // Trilinear: contract(T, S_i, S_j, S_k) (count each triple once)
-            size_t n_tri = trilinear_partners[i].size();
-            for (size_t n = 0; n < n_tri; ++n) {
-                size_t p1 = trilinear_partners[i][n][0];
-                size_t p2 = trilinear_partners[i][n][1];
-                
-                if (p1 > i && p2 > i) { // Avoid double counting
-                    const double* S_j = &state_flat[p1 * spin_dim];
-                    const double* S_k = &state_flat[p2 * spin_dim];
-                    const auto& T = trilinear_interaction[i][n];
-                    
-                    // Contract tensor: E += sum_{abc} T[a][b,c] * S_i[a] * S_j[b] * S_k[c]
-                    // Optimize by caching S_j[b] * S_k[c] products
-                    if (spin_dim <= 3) {
-                        // Small dimension: unroll and cache products
-                        double S_jk[9]; // max 3x3 = 9 products
-                        for (size_t b = 0; b < spin_dim; ++b) {
-                            for (size_t c = 0; c < spin_dim; ++c) {
-                                S_jk[b * spin_dim + c] = S_j[b] * S_k[c];
-                            }
-                        }
-                        
-                        for (size_t a = 0; a < spin_dim; ++a) {
-                            double temp = 0.0;
-                            for (size_t b = 0; b < spin_dim; ++b) {
-                                for (size_t c = 0; c < spin_dim; ++c) {
-                                    temp += T[a](b, c) * S_jk[b * spin_dim + c];
-                                }
-                            }
-                            E += S_i[a] * temp;
-                        }
-                    } else {
-                        // Larger dimension: optimize for cache locality
-                        // Strategy: compute matrix-vector products incrementally
-                        for (size_t a = 0; a < spin_dim; ++a) {
-                            double sum_a = 0.0;
-                            const auto& T_a = T[a]; // T[a] is a spin_dim x spin_dim matrix
-                            
-                            // Compute T_a * outer(S_j, S_k) contracted with basis vectors
-                            // This is: sum_{b,c} T_a(b,c) * S_j[b] * S_k[c]
-                            for (size_t b = 0; b < spin_dim; ++b) {
-                                double temp = 0.0;
-                                // Inner loop: accumulate over c with S_j[b] factored out
-                                for (size_t c = 0; c < spin_dim; ++c) {
-                                    temp += T_a(b, c) * S_k[c];
-                                }
-                                sum_a += S_j[b] * temp;
-                            }
-                            
-                            E += S_i[a] * sum_a;
-                        }
-                    }
-                }
-            }
-        }
-        
-        return E;
+        return total_energy_impl(flat_view(state_flat));
     }
 
     /**
-     * Compute local field at a site: H_eff = -dE/dS
+     * Energy gradient at a site, H = ∂E/∂S_i = -B + 2 A S_i + Σ J S_j + trilinear.
+     *
+     * Note the sign: this is the gradient, i.e. minus the physical effective
+     * field. The LLG right-hand side is dS/dt = H × S = S × B_eff.
      */
     SpinVector get_local_field(size_t site_index) const {
-        SpinVector H = -field[site_index];
-        
-        // On-site contribution
-        H += 2.0 * onsite_interaction[site_index] * spins[site_index];
-        
-        // Bilinear
-        size_t n_bi = bilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_bi; ++n) {
-            size_t partner = bilinear_partners[site_index][n];
-            SpinVector partner_spin = apply_twist_to_partner_spin(
-                spins[partner], bilinear_wrap_dir[site_index][n]);
-            H += bilinear_interaction[site_index][n] * partner_spin;
-        }
-        
-        // Trilinear (simplified - approximate field contribution)
-        size_t n_tri = trilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_tri; ++n) {
-            size_t p1 = trilinear_partners[site_index][n][0];
-            size_t p2 = trilinear_partners[site_index][n][1];
-            // Approximate: treat as coupling between spin products
-            double coupling = contract_trilinear(trilinear_interaction[site_index][n],
-                                                SpinVector::Ones(spin_dim),
-                                                spins[p1],
-                                                spins[p2]);
-            H += coupling * spins[site_index];
-        }
-        
+        SpinVector H(spin_dim);
+        get_local_field_flat_impl(spins_view(), site_index, H.data());
         return H;
     }
 
-
     /**
-     * Compute local field from flat state array (zero-allocation version for ODE integration)
+     * Energy gradient ∂E/∂S_i from a flat state array (zero allocation; the
+     * LLG hot path).
      */
     void get_local_field_flat(const double* state_flat, size_t site_index, double* H_out) const {
-        // Initialize H = -B
-        for (size_t d = 0; d < spin_dim; ++d) {
-            H_out[d] = -field[site_index](d);
-        }
-        
-        // On-site: H += 2*A*S
-        const double* S_i = &state_flat[site_index * spin_dim];
-        for (size_t d = 0; d < spin_dim; ++d) {
-            for (size_t d2 = 0; d2 < spin_dim; ++d2) {
-                H_out[d] += 2.0 * onsite_interaction[site_index](d, d2) * S_i[d2];
-            }
-        }
-        
-        // Bilinear: H += J * S_partner.
-        // Hot path uses the SoA bilinear table built in initialize().
-        const size_t bi_base = bi_flat_offset[site_index];
-        const size_t bi_end  = bi_flat_offset[site_index + 1];
-        const size_t D2      = bi_flat_D2;
-        for (size_t k = bi_base; k < bi_end; ++k) {
-            const size_t partner = bi_flat_partner[k];
-            const double* __restrict S_partner = &state_flat[partner * spin_dim];
-            const double* __restrict J         = &bi_flat_J[k * D2];
+        get_local_field_flat_impl(flat_view(state_flat), site_index, H_out);
+    }
 
-            if (__builtin_expect(bi_flat_needs_twist[k] != 0, 0)) {
-                double S_twisted[8] = {0.0};
-                for (size_t d = 0; d < 3; ++d) S_twisted[d] = S_partner[d];
-                const auto& wrap = bi_flat_wrap[k];
-                for (size_t dim = 0; dim < 3; ++dim) {
-                    if (wrap[dim] == 0) continue;
-                    double temp[3] = {0.0, 0.0, 0.0};
-                    if (wrap[dim] > 0) {
-                        for (size_t d = 0; d < 3; ++d) {
-                            for (size_t d2 = 0; d2 < 3; ++d2)
-                                temp[d] += twist_matrices[dim](d, d2) * S_twisted[d2];
-                        }
-                    } else {
-                        for (size_t d = 0; d < 3; ++d) {
-                            for (size_t d2 = 0; d2 < 3; ++d2)
-                                temp[d] += twist_matrices[dim](d2, d) * S_twisted[d2];
-                        }
-                    }
-                    for (size_t d = 0; d < 3; ++d) S_twisted[d] = temp[d];
-                }
-                for (size_t d = 0; d < spin_dim; ++d) {
-                    double row = 0.0;
-                    for (size_t d2 = 0; d2 < spin_dim; ++d2)
-                        row += J[d * spin_dim + d2] * S_twisted[d2];
-                    H_out[d] += row;
-                }
-            } else {
-                for (size_t d = 0; d < spin_dim; ++d) {
-                    double row = 0.0;
-                    for (size_t d2 = 0; d2 < spin_dim; ++d2)
-                        row += J[d * spin_dim + d2] * S_partner[d2];
-                    H_out[d] += row;
-                }
-            }
-        }
-        
-        // Trilinear: H += dE/dS_i from trilinear terms
-        // For E = sum_{abc} T[a](b,c) * S_i[a] * S_j[b] * S_k[c]
-        // dE/dS_i[a] = sum_{bc} T[a](b,c) * S_j[b] * S_k[c]
-        size_t n_tri = trilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_tri; ++n) {
-            size_t p1 = trilinear_partners[site_index][n][0];
-            size_t p2 = trilinear_partners[site_index][n][1];
-            
-            const double* S_j = &state_flat[p1 * spin_dim];
-            const double* S_k = &state_flat[p2 * spin_dim];
-            const auto& T = trilinear_interaction[site_index][n];
-            
-            // Compute field contribution: H[a] += sum_{bc} T[a](b,c) * S_j[b] * S_k[c]
-            if (spin_dim <= 3) {
-                // Small dimension: cache S_j[b] * S_k[c] products
-                double S_jk[9];
-                for (size_t b = 0; b < spin_dim; ++b) {
-                    for (size_t c = 0; c < spin_dim; ++c) {
-                        S_jk[b * spin_dim + c] = S_j[b] * S_k[c];
-                    }
-                }
-                
-                for (size_t a = 0; a < spin_dim; ++a) {
-                    double temp = 0.0;
-                    for (size_t b = 0; b < spin_dim; ++b) {
-                        for (size_t c = 0; c < spin_dim; ++c) {
-                            temp += T[a](b, c) * S_jk[b * spin_dim + c];
-                        }
-                    }
-                    H_out[a] += temp;
-                }
-            } else {
-                // Larger dimension: cache-friendly pattern
-                for (size_t a = 0; a < spin_dim; ++a) {
-                    double sum_a = 0.0;
-                    const auto& T_a = T[a];
-                    
-                    for (size_t b = 0; b < spin_dim; ++b) {
-                        double temp = 0.0;
-                        for (size_t c = 0; c < spin_dim; ++c) {
-                            temp += T_a(b, c) * S_k[c];
-                        }
-                        sum_a += S_j[b] * temp;
-                    }
-                    
-                    H_out[a] += sum_a;
-                }
-            }
+    template<typename SpinOf>
+    inline void get_local_field_flat_impl(const SpinOf& spin_of, size_t site_index,
+                                          double* H_out) const {
+        linear_field(site_index, spin_of, H_out);
+        const auto& A = onsite_interaction[site_index];
+        const double* S_i = spin_of(site_index);
+        for (size_t a = 0; a < spin_dim; ++a) {
+            double row = 0.0;
+            for (size_t b = 0; b < spin_dim; ++b) row += (A(a, b) + A(b, a)) * S_i[b];
+            H_out[a] += row;
         }
     }
-    
+
     /**
-     * Compute local field at a site: H_eff = -dE/dS
+     * Energy gradient of site `site_index` in an arbitrary configuration.
      */
-    SpinVector get_local_field_lattice(SpinConfig curr_spins, size_t site_index) const {
-        SpinVector H = -field[site_index];
-        
-        // On-site contribution
-        H += 2.0 * onsite_interaction[site_index] * curr_spins[site_index];
-        
-        // Bilinear
-        size_t n_bi = bilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_bi; ++n) {
-            size_t partner = bilinear_partners[site_index][n];
-            SpinVector partner_spin = apply_twist_to_partner_spin(
-                curr_spins[partner], bilinear_wrap_dir[site_index][n]);
-            H += bilinear_interaction[site_index][n] * partner_spin;
-        }
-        
-        // Trilinear (simplified - approximate field contribution)
-        size_t n_tri = trilinear_partners[site_index].size();
-        for (size_t n = 0; n < n_tri; ++n) {
-            size_t p1 = trilinear_partners[site_index][n][0];
-            size_t p2 = trilinear_partners[site_index][n][1];
-            // Approximate: treat as coupling between spin products
-            double coupling = contract_trilinear(trilinear_interaction[site_index][n],
-                                                SpinVector::Ones(spin_dim),
-                                                curr_spins[p1],
-                                                curr_spins[p2]);
-            H += coupling * curr_spins[site_index];
-        }
-        
+    SpinVector get_local_field_lattice(const SpinConfig& curr_spins, size_t site_index) const {
+        SpinVector H(spin_dim);
+        get_local_field_flat_impl(SpinsView{curr_spins}, site_index, H.data());
         return H;
     }
-
 
     // ============================================================
     // AUTOCORRELATION ANALYSIS
     // ============================================================
 
     /**
-     * Compute integrated autocorrelation time from energy time series
+     * Integrated autocorrelation time of a series (Gamma method with automatic
+     * windowing) — delegates to mc::compute_autocorrelation.
      */
-    AutocorrelationResult compute_autocorrelation(const vector<double>& energies, 
-                                                   size_t base_interval = 10);
-
-    // ============================================================
-    // BINNING ANALYSIS FOR ERROR ESTIMATION
-    // ============================================================
-
-    /**
-     * Binning analysis for error estimation of a scalar observable
-     * 
-     * Performs recursive blocking to estimate statistical error with autocorrelation.
-     * The error plateaus when bin size exceeds the correlation length.
-     * 
-     * @param data Vector of observable measurements
-     * @return BinningResult containing mean, error, and binning information
-     */
-    static BinningResult binning_analysis(const vector<double>& data) {
-        BinningResult result;
-        
-        if (data.empty()) {
-            result.mean = 0.0;
-            result.error = 0.0;
-            result.tau_int = 1.0;
-            result.optimal_bin_level = 0;
-            return result;
-        }
-        
-        size_t n = data.size();
-        
-        // Compute mean
-        result.mean = std::accumulate(data.begin(), data.end(), 0.0) / double(n);
-        
-        if (n < 4) {
-            // Too few samples for meaningful analysis
-            double var = 0.0;
-            for (double x : data) var += (x - result.mean) * (x - result.mean);
-            result.error = std::sqrt(var / (n * (n - 1)));
-            result.tau_int = 1.0;
-            result.optimal_bin_level = 0;
-            return result;
-        }
-        
-        // Recursive blocking: progressively halve the data by averaging pairs
-        vector<double> binned_data = data;
-        size_t level = 0;
-        size_t max_levels = static_cast<size_t>(std::log2(n)) - 1;
-        
-        result.errors_by_level.reserve(max_levels);
-        
-        while (binned_data.size() >= 4) {
-            size_t m = binned_data.size();
-            
-            // Compute variance at this level
-            double sum = 0.0, sum2 = 0.0;
-            for (double x : binned_data) {
-                sum += x;
-                sum2 += x * x;
-            }
-            double mean_level = sum / m;
-            double var_level = (sum2 / m - mean_level * mean_level);
-            double error_level = std::sqrt(var_level / (m - 1));
-            
-            result.errors_by_level.push_back(error_level);
-            
-            // Block the data: average consecutive pairs
-            vector<double> new_binned;
-            new_binned.reserve(m / 2);
-            for (size_t i = 0; i + 1 < m; i += 2) {
-                new_binned.push_back(0.5 * (binned_data[i] + binned_data[i + 1]));
-            }
-            binned_data = std::move(new_binned);
-            ++level;
-        }
-        
-        // Find optimal level where error has plateaued
-        // Look for where error stops growing significantly
-        result.optimal_bin_level = 0;
-        if (result.errors_by_level.size() > 2) {
-            double max_error = 0.0;
-            for (size_t l = 0; l < result.errors_by_level.size(); ++l) {
-                if (result.errors_by_level[l] > max_error) {
-                    max_error = result.errors_by_level[l];
-                    result.optimal_bin_level = l;
-                }
-            }
-        }
-        
-        // Use error from optimal level, or last level with at least 4 samples
-        if (!result.errors_by_level.empty()) {
-            // Use error from level where error has approximately plateaued
-            size_t use_level = std::min(result.optimal_bin_level + 1, result.errors_by_level.size() - 1);
-            result.error = result.errors_by_level[use_level];
-            
-            // Estimate tau_int from ratio of blocked variance to naive variance
-            if (result.errors_by_level[0] > 1e-20) {
-                double ratio = result.error / result.errors_by_level[0];
-                result.tau_int = 0.5 * ratio * ratio;
-            } else {
-                result.tau_int = 1.0;
-            }
-        } else {
-            result.error = 0.0;
-            result.tau_int = 1.0;
-        }
-        
-        return result;
+    AutocorrelationResult compute_autocorrelation(const vector<double>& energies,
+                                                   size_t base_interval = 10) {
+        return mc::compute_autocorrelation(energies, base_interval);
     }
 
-    /**
-     * Binning analysis for vector observable (component-wise)
-     * 
-     * @param data Vector of vector measurements
-     * @return Vector of BinningResult, one per component
-     */
+    /// Binning analysis of a scalar observable — delegates to mc::binning_analysis.
+    static BinningResult binning_analysis(const vector<double>& data) {
+        return mc::binning_analysis(data);
+    }
+
+    /// Component-wise binning analysis — delegates to mc::binning_analysis_vector.
     static vector<BinningResult> binning_analysis_vector(const vector<SpinVector>& data) {
-        if (data.empty()) return {};
-        
-        size_t dim = data[0].size();
-        vector<BinningResult> results(dim);
-        
-        // Extract each component and analyze separately
-        for (size_t d = 0; d < dim; ++d) {
-            vector<double> component(data.size());
-            for (size_t i = 0; i < data.size(); ++i) {
-                component[i] = data[i](d);
-            }
-            results[d] = binning_analysis(component);
-        }
-        
-        return results;
+        return mc::binning_analysis_vector<SpinVector>(data);
     }
 
     // ============================================================
@@ -2503,7 +1981,10 @@ public:
     ThermodynamicObservables compute_thermodynamic_observables(
         const vector<double>& energies,
         const vector<vector<SpinVector>>& sublattice_mags,
-        double T) const;
+        double T) const {
+        return mc::compute_thermodynamic_observables<SpinVector>(energies, sublattice_mags, T,
+                                                                 lattice_size);
+    }
 
     /**
      * Save comprehensive thermodynamic observables to files
@@ -2623,22 +2104,8 @@ public:
                 const double rand_uni  = rand_uniforms[j];
                 double*      old_spin  = spins[site].data();
 
-                // Build the proposed spin in `new_spin_buf` with no
-                // allocation. For Gaussian moves we add a length-spin_length
-                // offset and renormalise (rejection if it underflows).
-                if (gaussian_move) {
-                    gen_random_spin_into(new_spin_buf, spin_length);
-                    double sum_sq = 0.0;
-                    for (size_t d = 0; d < spin_dim; ++d) {
-                        new_spin_buf[d] = old_spin[d] + sigma * new_spin_buf[d];
-                        sum_sq += new_spin_buf[d] * new_spin_buf[d];
-                    }
-                    if (sum_sq < 1e-20) continue;  // pathological: skip
-                    const double inv_norm = double(spin_length) / std::sqrt(sum_sq);
-                    for (size_t d = 0; d < spin_dim; ++d) new_spin_buf[d] *= inv_norm;
-                } else {
-                    gen_random_spin_into(new_spin_buf, spin_length);
-                }
+                // Build the proposed spin in `new_spin_buf` with no allocation.
+                if (!propose_spin(old_spin, gaussian_move, sigma, new_spin_buf)) continue;
 
                 const double dE = site_energy_diff_flat(new_spin_buf, old_spin, site);
 
@@ -2737,19 +2204,7 @@ public:
                     const size_t site     = sites_by_color_csr[off];
                     double*      old_spin = spins[site].data();
 
-                    if (gaussian_move) {
-                        gen_random_spin_into(new_spin_buf, spin_length);
-                        double sum_sq = 0.0;
-                        for (size_t d = 0; d < spin_dim; ++d) {
-                            new_spin_buf[d] = old_spin[d] + sigma * new_spin_buf[d];
-                            sum_sq += new_spin_buf[d] * new_spin_buf[d];
-                        }
-                        if (sum_sq < 1e-20) continue;
-                        const double inv_norm = double(spin_length) / std::sqrt(sum_sq);
-                        for (size_t d = 0; d < spin_dim; ++d) new_spin_buf[d] *= inv_norm;
-                    } else {
-                        gen_random_spin_into(new_spin_buf, spin_length);
-                    }
+                    if (!propose_spin(old_spin, gaussian_move, sigma, new_spin_buf)) continue;
 
                     const double dE = site_energy_diff_flat(new_spin_buf, old_spin, site);
 
@@ -2786,6 +2241,199 @@ public:
         return double(accepted) / double(lattice_size);
     }
 
+    // ------------------------------------------------------------------
+    // Heat-bath update (Miyatake et al., J. Phys. C 19, 2539 (1986)).
+    //
+    // For a local energy g·S_i (all terms linear in S_i), the conditional
+    // distribution is P(S_i) ∝ exp(-β g·S_i): with u = cos∠(S_i, -ĝ) and
+    // b = β|g|s it is P(u) ∝ exp(b u) on [-1, 1], sampled exactly by
+    //     u = 1 + log1p(ξ expm1(-2b)) / b,   φ uniform.
+    // Rejection-free, and far more efficient than uniform Metropolis at low
+    // T. With an anisotropic on-site term the heat-bath draw of the linear
+    // part is an independence proposal; Metropolis-Hastings then accepts it
+    // with min(1, exp(-β ΔE_onsite)), which is exact. Only SO(3) spins;
+    // other spin dimensions fall back to Metropolis.
+    // ------------------------------------------------------------------
+    inline bool heat_bath_site(size_t site, double beta) {
+        double g[MAX_SPIN_DIM];
+        linear_field(site, spins_view(), g);
+        if (su3_cp2) {
+            // Exact draw from exp(-beta g.n) on CP^2 (classical_spin::su3::sample_linear_cp2).
+            double n_new[8];
+            classical_spin::su3::sample_linear_cp2(g, beta, n_new);
+            double* n = spins[site].data();
+            if (!onsite_scalar[site]) {
+                const double dE = onsite_energy(site, n_new) - onsite_energy(site, n);
+                if (dE > 0.0 && random_double_lehman(0.0, 1.0) >= std::exp(-beta * dE)) return false;
+            }
+            std::memcpy(n, n_new, sizeof(n_new));
+            return true;
+        }
+        const double s = double(spin_length);
+        const double gn = std::sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+        double S_new[3];
+        if (gn * beta * s < 1e-12) {
+            random_point_on_sphere(S_new, 3, s);
+        } else {
+            const double b = beta * gn * s;
+            const double xi = random_double_lehman(0.0, 1.0);
+            double u = 1.0 + std::log1p(xi * std::expm1(-2.0 * b)) / b;
+            u = std::clamp(u, -1.0, 1.0);
+            const double phi = random_double_lehman(0.0, 2.0 * M_PI);
+            const double n[3] = {-g[0] / gn, -g[1] / gn, -g[2] / gn};
+            // Orthonormal basis (e1, e2) of the plane normal to n.
+            double e1[3];
+            if (std::abs(n[0]) < 0.9) { e1[0] = 0.0; e1[1] = -n[2]; e1[2] = n[1]; }
+            else                      { e1[0] = n[2]; e1[1] = 0.0; e1[2] = -n[0]; }
+            const double e1n = std::sqrt(e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]);
+            for (double& c : e1) c /= e1n;
+            const double e2[3] = {n[1] * e1[2] - n[2] * e1[1], n[2] * e1[0] - n[0] * e1[2],
+                                  n[0] * e1[1] - n[1] * e1[0]};
+            const double r = std::sqrt(std::max(0.0, 1.0 - u * u));
+            const double c = std::cos(phi), sn = std::sin(phi);
+            for (int d = 0; d < 3; ++d) S_new[d] = s * (u * n[d] + r * (c * e1[d] + sn * e2[d]));
+        }
+        double* S = spins[site].data();
+        if (!onsite_scalar[site]) {
+            const double dE = onsite_energy(site, S_new) - onsite_energy(site, S);
+            if (dE > 0.0 && random_double_lehman(0.0, 1.0) >= std::exp(-beta * dE)) return false;
+        }
+        S[0] = S_new[0]; S[1] = S_new[1]; S[2] = S_new[2];
+        return true;
+    }
+
+    /// Heat-bath sweep in natural site order; returns the acceptance ratio
+    /// (1 unless anisotropic on-site terms reject some draws).
+    double heat_bath(double T) {
+        if (T <= 0.0) return 0.0;
+        if (!heat_bath_available()) return metropolis(T);
+        const double beta = 1.0 / T;
+        size_t accepted = 0;
+        for (size_t site = 0; site < lattice_size; ++site) accepted += heat_bath_site(site, beta);
+        return double(accepted) / double(lattice_size);
+    }
+
+    /// Coloured, race-free OpenMP heat-bath sweep (see metropolis_parallel).
+    double heat_bath_parallel(double T) {
+        if (T <= 0.0) return 0.0;
+        if (!heat_bath_available()) return metropolis_parallel(T);
+#ifdef _OPENMP
+        if (n_colors == 0 || omp_get_max_threads() <= 1) return heat_bath(T);
+#else
+        return heat_bath(T);
+#endif
+        const double beta = 1.0 / T;
+        size_t accepted = 0;
+#ifdef _OPENMP
+        #pragma omp parallel reduction(+:accepted)
+#endif
+        {
+            for (size_t c = 0; c < n_colors; ++c) {
+                const size_t off_lo = sites_by_color_csr_off[c];
+                const size_t off_hi = sites_by_color_csr_off[c + 1];
+#ifdef _OPENMP
+                #pragma omp for schedule(static) nowait
+#endif
+                for (size_t off = off_lo; off < off_hi; ++off)
+                    accepted += heat_bath_site(sites_by_color_csr[off], beta);
+#ifdef _OPENMP
+                #pragma omp barrier
+#endif
+            }
+        }
+        return double(accepted) / double(lattice_size);
+    }
+
+    // ------------------------------------------------------------------
+    // Local-update policy used by the SA / PT / measurement drivers.
+    // ------------------------------------------------------------------
+    enum class LocalUpdate { Metropolis, Gaussian, HeatBath };
+
+    // Kernel selection for local_sweep(): heat_bath / metropolis with uniform
+    // or Gaussian (σ) proposals; the coloured OpenMP kernels are used when
+    // more than one thread is available and the lattice has at least
+    // parallel_sweep_min_sites sites (reproducible for a fixed thread count).
+    LocalUpdate local_update = LocalUpdate::Metropolis;
+    size_t parallel_sweep_min_sites = 4096;
+
+    // State space of 8-component (SU(3), qutrit) spins in Monte Carlo. CP^2:
+    // pure states n = <psi|lambda|psi> (|n|^2 = 4/3) with the Fubini-Study
+    // measure — the default when the unit cell uses the Gell-Mann bracket
+    // (UnitCell::poisson_bracket = 2, the E = <psi|H|psi> convention whose
+    // dynamics stay on CP^2). Otherwise (legacy bracket, other spin_dim) the
+    // sphere |S| = spin_length. Set with set_su3_mc_manifold.
+    bool su3_cp2 = false;
+
+    /// "cp2", "sphere", or "" / "auto" (CP^2 iff spin_dim == 8 with the Gell-Mann bracket).
+    /// Switching to CP^2 projects the current spins onto it.
+    void set_su3_mc_manifold(const string& name) {
+        if (name.empty() || name == "auto") {
+            su3_cp2 = (spin_dim == 8 && unit_cell.poisson_bracket == 2.0);
+        } else if (name == "cp2" || name == "CP2") {
+            if (spin_dim != 8) throw std::invalid_argument("su3_mc_manifold = cp2 needs spin_dim 8");
+            su3_cp2 = true;
+        } else if (name == "sphere") {
+            su3_cp2 = false;
+        } else {
+            throw std::invalid_argument("unknown su3_mc_manifold '" + name + "' (valid: cp2, sphere)");
+        }
+        if (su3_cp2) {
+            project_su3_states();
+        } else {
+            // Back on the sphere |S| = spin_length (CP^2 states have |n| = 2/sqrt 3).
+            const double s = double(spin_length);
+            for (auto& v : spins) {
+                const double n = v.norm();
+                if (n > 0.0 && std::abs(n - s) > 1e-12 * s) v *= s / n;
+            }
+        }
+    }
+
+    /// On CP^2, replace every spin by its closest pure qutrit state (exact for
+    /// any positive multiple of a pure state); no-op otherwise.
+    void project_su3_states() {
+        if (!su3_cp2) return;
+        for (auto& s : spins) classical_spin::su3::project_to_cp2(s.data());
+    }
+
+    /// Whether heat_bath() is exact for these spins (SO(3), or SU(3) on CP^2).
+    bool heat_bath_available() const { return spin_dim == 3 || su3_cp2; }
+
+    static LocalUpdate parse_local_update(const string& name) {
+        if (name == "metropolis" || name == "uniform") return LocalUpdate::Metropolis;
+        if (name == "gaussian" || name == "adaptive") return LocalUpdate::Gaussian;
+        if (name == "heat_bath" || name == "heatbath") return LocalUpdate::HeatBath;
+        throw std::invalid_argument("unknown local update '" + name +
+                                    "' (valid: metropolis, gaussian, heat_bath)");
+    }
+
+    bool use_parallel_sweeps() const {
+#ifdef _OPENMP
+        return n_colors > 0 && lattice_size >= parallel_sweep_min_sites && omp_get_max_threads() > 1;
+#else
+        return false;
+#endif
+    }
+
+    /**
+     * One local-update sweep at temperature T with the configured policy.
+     * `gaussian_move` (legacy flag) selects Gaussian proposals of width σ
+     * when the policy is Metropolis. Returns the acceptance ratio.
+     */
+    double local_sweep(double T, bool gaussian_move, double sigma) {
+        const bool par = use_parallel_sweeps();
+        if (local_update == LocalUpdate::HeatBath && heat_bath_available())
+            return par ? heat_bath_parallel(T) : heat_bath(T);
+        const bool gauss = gaussian_move || local_update == LocalUpdate::Gaussian;
+        return par ? metropolis_parallel(T, gauss, sigma) : metropolis(T, gauss, sigma);
+    }
+
+    /// Overrelaxation sweep through the same serial/parallel selection.
+    void overrelaxation_sweep(double T) {
+        if (use_parallel_sweeps()) overrelaxation_parallel(T);
+        else overrelaxation(T);
+    }
+
     /**
      * Gaussian move around current spin
      *
@@ -2801,103 +2449,70 @@ public:
     }
 
     /**
-     * Over-relaxation sweep (microcanonical, zero acceptance rate).
-     * Reflects each spin across its local field direction.
+     * Overrelaxation move at one site: reflect S_i about its linear field g
+     * (Zeeman + exchange + trilinear), S' = 2 (S·g) g / |g|² - S.
      *
-     * Now sequential (was random with replacement → ~37% sites missed per
-     * sweep due to coupon-collector). Ergodicity unchanged; thermodynamic
-     * averages unaffected.
+     * The reflection conserves every term linear in S_i exactly, so it is a
+     * valid microcanonical move whenever the on-site term is constant on the
+     * sphere. An anisotropic on-site term S^T A S is NOT conserved; for such
+     * sites the reflection (an involution, hence a symmetric proposal) is
+     * accepted with min(1, exp(-ΔE_onsite / T)) when T > 0 and skipped when
+     * T <= 0, which keeps detailed balance in both cases. (The previous
+     * version reflected about g + 2 A S_i, which conserves neither and
+     * biased every model with single-ion anisotropy.)
+     *
+     * Returns true if the spin changed.
      */
-    void overrelaxation() {
-        constexpr size_t MAX_SPIN_DIM = 16;
-        double H_buf[MAX_SPIN_DIM];
-        for (size_t site = 0; site < lattice_size; ++site) {
-            const double* B = field[site].data();
-            for (size_t d = 0; d < spin_dim; ++d) H_buf[d] = -B[d];
-
-            const auto& A = onsite_interaction[site];
-            const double* S = spins[site].data();
-            for (size_t a = 0; a < spin_dim; ++a) {
-                double acc = 0.0;
-                for (size_t b = 0; b < spin_dim; ++b) acc += A(a, b) * S[b];
-                H_buf[a] += 2.0 * acc;
+    inline bool overrelax_site(size_t site, double T) {
+        double g[MAX_SPIN_DIM];
+        linear_field(site, spins_view(), g);
+        double norm_sq = 0.0, S_dot_g = 0.0;
+        double* S = spins[site].data();
+        if (su3_cp2) {
+            // The R^8 reflection leaves CP^2: randomise the relative phases in
+            // the eigenbasis of g.lambda instead (conserves g.n; symmetric,
+            // see classical_spin::su3::randomize_phases_cp2).
+            double n_new[8];
+            classical_spin::su3::randomize_phases_cp2(g, S, n_new);
+            if (!onsite_scalar[site]) {
+                if (T <= 0.0) return false;
+                const double dE = onsite_energy(site, n_new) - onsite_energy(site, S);
+                if (dE > 0.0 && random_double_lehman(0.0, 1.0) >= std::exp(-dE / T)) return false;
             }
-
-            // Bilinear contribution — SoA hot path, twist BC is cold.
-            const size_t bi_base = bi_flat_offset[site];
-            const size_t bi_end  = bi_flat_offset[site + 1];
-            const size_t D2      = bi_flat_D2;
-            for (size_t k = bi_base; k < bi_end; ++k) {
-                const size_t partner = bi_flat_partner[k];
-                const double* __restrict P = spins[partner].data();
-                const double* __restrict J = &bi_flat_J[k * D2];
-
-                if (__builtin_expect(bi_flat_needs_twist[k] != 0, 0)) {
-                    double tw[3] = {P[0], P[1], P[2]};
-                    const auto& wrap = bi_flat_wrap[k];
-                    for (size_t dim = 0; dim < 3; ++dim) {
-                        if (wrap[dim] == 0) continue;
-                        double tmp[3] = {0, 0, 0};
-                        if (wrap[dim] > 0) {
-                            for (size_t d = 0; d < 3; ++d)
-                                tmp[d] = twist_matrices[dim](d, 0) * tw[0]
-                                       + twist_matrices[dim](d, 1) * tw[1]
-                                       + twist_matrices[dim](d, 2) * tw[2];
-                        } else {
-                            for (size_t d = 0; d < 3; ++d)
-                                tmp[d] = twist_matrices[dim](0, d) * tw[0]
-                                       + twist_matrices[dim](1, d) * tw[1]
-                                       + twist_matrices[dim](2, d) * tw[2];
-                        }
-                        tw[0] = tmp[0]; tw[1] = tmp[1]; tw[2] = tmp[2];
-                    }
-                    for (size_t a = 0; a < spin_dim; ++a) {
-                        double acc = 0.0;
-                        for (size_t b = 0; b < spin_dim; ++b)
-                            acc += J[a * spin_dim + b] * tw[b];
-                        H_buf[a] += acc;
-                    }
-                } else {
-                    for (size_t a = 0; a < spin_dim; ++a) {
-                        double acc = 0.0;
-                        for (size_t b = 0; b < spin_dim; ++b)
-                            acc += J[a * spin_dim + b] * P[b];
-                        H_buf[a] += acc;
-                    }
-                }
-            }
-
-            const size_t n_tri = trilinear_partners[site].size();
-            for (size_t n = 0; n < n_tri; ++n) {
-                const size_t p1 = trilinear_partners[site][n][0];
-                const size_t p2 = trilinear_partners[site][n][1];
-                const double* S_j = spins[p1].data();
-                const double* S_k = spins[p2].data();
-                const auto& T = trilinear_interaction[site][n];
-                double S_jk[64];
-                for (size_t b = 0; b < spin_dim; ++b)
-                    for (size_t c = 0; c < spin_dim; ++c)
-                        S_jk[b * spin_dim + c] = S_j[b] * S_k[c];
-                for (size_t a = 0; a < spin_dim; ++a) {
-                    double acc = 0.0;
-                    for (size_t b = 0; b < spin_dim; ++b)
-                        for (size_t c = 0; c < spin_dim; ++c)
-                            acc += T[a](b, c) * S_jk[b * spin_dim + c];
-                    H_buf[a] += acc;
-                }
-            }
-
-            // Reflect: S' = 2 (S·H) H / |H|^2 - S
-            double norm_sq = 0.0;
-            for (size_t d = 0; d < spin_dim; ++d) norm_sq += H_buf[d] * H_buf[d];
-            if (norm_sq <= 0.0) continue;
-
-            double S_dot_H = 0.0;
-            double* Sw = spins[site].data();
-            for (size_t d = 0; d < spin_dim; ++d) S_dot_H += Sw[d] * H_buf[d];
-            const double k = 2.0 * S_dot_H / norm_sq;
-            for (size_t d = 0; d < spin_dim; ++d) Sw[d] = k * H_buf[d] - Sw[d];
+            std::memcpy(S, n_new, sizeof(n_new));
+            return true;
         }
+        for (size_t d = 0; d < spin_dim; ++d) {
+            norm_sq += g[d] * g[d];
+            S_dot_g += S[d] * g[d];
+        }
+        if (norm_sq <= 0.0) return false;
+        const double k = 2.0 * S_dot_g / norm_sq;
+        if (onsite_scalar[site]) {
+            for (size_t d = 0; d < spin_dim; ++d) S[d] = k * g[d] - S[d];
+            return true;
+        }
+        if (T <= 0.0) return false;
+        double S_new[MAX_SPIN_DIM];
+        for (size_t d = 0; d < spin_dim; ++d) S_new[d] = k * g[d] - S[d];
+        const double dE = onsite_energy(site, S_new) - onsite_energy(site, S);
+        if (dE <= 0.0 || random_double_lehman(0.0, 1.0) < std::exp(-dE / T)) {
+            std::memcpy(S, S_new, spin_dim * sizeof(double));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Overrelaxation sweep over all sites in natural order.
+     *
+     * Microcanonical (zero rejection) for models without single-ion
+     * anisotropy. With anisotropic on-site terms pass the simulation
+     * temperature so that those sites receive a Metropolis-corrected
+     * reflection; with the default T = 0 they are left untouched.
+     */
+    void overrelaxation(double T = 0.0) {
+        for (size_t site = 0; site < lattice_size; ++site) overrelax_site(site, T);
     }
 
     /**
@@ -2912,15 +2527,13 @@ public:
      * Falls back to the serial `overrelaxation()` if no colour partition
      * is built or only one thread is available.
      */
-    void overrelaxation_parallel() {
-        if (n_colors == 0) { overrelaxation(); return; }
+    void overrelaxation_parallel(double T = 0.0) {
+        if (n_colors == 0) { overrelaxation(T); return; }
 #ifdef _OPENMP
-        if (omp_get_max_threads() <= 1) { overrelaxation(); return; }
+        if (omp_get_max_threads() <= 1) { overrelaxation(T); return; }
 #else
-        overrelaxation(); return;
+        overrelaxation(T); return;
 #endif
-
-        constexpr size_t MAX_SPIN_DIM = 16;
 
         // PERSISTENT OpenMP region: one fork/join for the whole sweep,
         // with #pragma omp barrier between colour passes. See the
@@ -2929,142 +2542,204 @@ public:
         #pragma omp parallel
 #endif
         {
-            double H_buf[MAX_SPIN_DIM];
-
             for (size_t c = 0; c < n_colors; ++c) {
                 const size_t off_lo = sites_by_color_csr_off[c];
                 const size_t off_hi = sites_by_color_csr_off[c + 1];
-
 #ifdef _OPENMP
                 #pragma omp for schedule(static) nowait
 #endif
-                for (size_t off = off_lo; off < off_hi; ++off) {
-                    const size_t site = sites_by_color_csr[off];
-                    const double* B = field[site].data();
-                    for (size_t d = 0; d < spin_dim; ++d) H_buf[d] = -B[d];
-
-                    const auto& A = onsite_interaction[site];
-                    const double* S = spins[site].data();
-                    for (size_t a = 0; a < spin_dim; ++a) {
-                        double acc = 0.0;
-                        for (size_t b = 0; b < spin_dim; ++b) acc += A(a, b) * S[b];
-                        H_buf[a] += 2.0 * acc;
-                    }
-
-                    const size_t bi_base = bi_flat_offset[site];
-                    const size_t bi_end  = bi_flat_offset[site + 1];
-                    const size_t D2      = bi_flat_D2;
-                    for (size_t k = bi_base; k < bi_end; ++k) {
-                        const size_t partner = bi_flat_partner[k];
-                        const double* __restrict P = spins[partner].data();
-                        const double* __restrict J = &bi_flat_J[k * D2];
-
-                        if (__builtin_expect(bi_flat_needs_twist[k] != 0, 0)) {
-                            double tw[3] = {P[0], P[1], P[2]};
-                            const auto& wrap = bi_flat_wrap[k];
-                            for (size_t dim = 0; dim < 3; ++dim) {
-                                if (wrap[dim] == 0) continue;
-                                double tmp[3] = {0, 0, 0};
-                                if (wrap[dim] > 0) {
-                                    for (size_t d = 0; d < 3; ++d)
-                                        tmp[d] = twist_matrices[dim](d, 0) * tw[0]
-                                               + twist_matrices[dim](d, 1) * tw[1]
-                                               + twist_matrices[dim](d, 2) * tw[2];
-                                } else {
-                                    for (size_t d = 0; d < 3; ++d)
-                                        tmp[d] = twist_matrices[dim](0, d) * tw[0]
-                                               + twist_matrices[dim](1, d) * tw[1]
-                                               + twist_matrices[dim](2, d) * tw[2];
-                                }
-                                tw[0] = tmp[0]; tw[1] = tmp[1]; tw[2] = tmp[2];
-                            }
-                            for (size_t a = 0; a < spin_dim; ++a) {
-                                double acc = 0.0;
-                                for (size_t b = 0; b < spin_dim; ++b)
-                                    acc += J[a * spin_dim + b] * tw[b];
-                                H_buf[a] += acc;
-                            }
-                        } else {
-                            for (size_t a = 0; a < spin_dim; ++a) {
-                                double acc = 0.0;
-                                for (size_t b = 0; b < spin_dim; ++b)
-                                    acc += J[a * spin_dim + b] * P[b];
-                                H_buf[a] += acc;
-                            }
-                        }
-                    }
-
-                    const size_t n_tri = trilinear_partners[site].size();
-                    for (size_t n = 0; n < n_tri; ++n) {
-                        const size_t p1 = trilinear_partners[site][n][0];
-                        const size_t p2 = trilinear_partners[site][n][1];
-                        const double* S_j = spins[p1].data();
-                        const double* S_k = spins[p2].data();
-                        const auto& T = trilinear_interaction[site][n];
-                        double S_jk[64];
-                        for (size_t b = 0; b < spin_dim; ++b)
-                            for (size_t cc = 0; cc < spin_dim; ++cc)
-                                S_jk[b * spin_dim + cc] = S_j[b] * S_k[cc];
-                        for (size_t a = 0; a < spin_dim; ++a) {
-                            double acc = 0.0;
-                            for (size_t b = 0; b < spin_dim; ++b)
-                                for (size_t cc = 0; cc < spin_dim; ++cc)
-                                    acc += T[a](b, cc) * S_jk[b * spin_dim + cc];
-                            H_buf[a] += acc;
-                        }
-                    }
-
-                    double norm_sq = 0.0;
-                    for (size_t d = 0; d < spin_dim; ++d) norm_sq += H_buf[d] * H_buf[d];
-                    if (norm_sq <= 0.0) continue;
-
-                    double S_dot_H = 0.0;
-                    double* Sw = spins[site].data();
-                    for (size_t d = 0; d < spin_dim; ++d) S_dot_H += Sw[d] * H_buf[d];
-                    const double k_refl = 2.0 * S_dot_H / norm_sq;
-                    for (size_t d = 0; d < spin_dim; ++d)
-                        Sw[d] = k_refl * H_buf[d] - Sw[d];
-                }
+                for (size_t off = off_lo; off < off_hi; ++off)
+                    overrelax_site(sites_by_color_csr[off], T);
                 // Synchronise threads before moving to the next colour.
 #ifdef _OPENMP
                 #pragma omp barrier
 #endif
-            } // end colour loop
-        } // end omp parallel
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cluster moves for continuous spins (Wolff 1989, Swendsen-Wang 1987).
+    //
+    // A random unit vector r defines the reflection R = 1 - 2 r r^T.
+    // Writing S_i = S_i^⊥ + s_i r with s_i = S_i·r, a bond energy
+    // S_i^T J S_j contains the embedded Ising term x_ij = K_ij s_i s_j with
+    // K_ij = r^T J r. Remember E = +S^T J S here (J > 0 antiferromagnetic),
+    // so a bond is *satisfied* when x_ij < 0, and the Fortuin-Kasteleyn
+    // construction activates it with probability
+    //     p_ij = 1 - exp(-2 β |x_ij|)   if x_ij < 0,   0 otherwise.
+    // (The previous implementation activated *unsatisfied* bonds, i.e. had
+    // the sign of the coupling reversed — no clusters at all for
+    // ferromagnets, wrong ones for antiferromagnets — and used exp(-β|x|)
+    // for the ghost bond instead of exp(-2β|x|).)
+    //
+    // Everything that is not of the embedded form is exact-corrected: the
+    // residual ΔE_res = ΔE_true - ΔE_embedded of a cluster flip (anisotropic
+    // or DM parts of J, anisotropic on-site terms, trilinear couplings,
+    // twisted bonds, and the Zeeman term when no ghost spin is used) enters
+    // a Metropolis filter min(1, exp(-β ΔE_res)). Flipping a whole FK
+    // cluster leaves the joint bond-spin weight invariant, so the filtered
+    // move satisfies detailed balance for any Hamiltonian; for isotropic
+    // Heisenberg exchange ΔE_res ≡ 0 and the filter is skipped entirely.
+    // ------------------------------------------------------------------
+
+    /// K = r^T J r for bond slot k, or 0 for bonds that cannot be embedded
+    /// exactly (twisted boundary bonds when a twist is active).
+    inline double embedded_coupling(size_t k, const double* r) const {
+        const double* J = &bi_flat_J[k * bi_flat_D2];
+        double K = 0.0;
+        for (size_t a = 0; a < spin_dim; ++a) {
+            double row = 0.0;
+            for (size_t b = 0; b < spin_dim; ++b) row += J[a * spin_dim + b] * r[b];
+            K += r[a] * row;
+        }
+        return K;
+    }
+
+    /// True if every coupling is invariant under any reflection: scalar
+    /// (isotropic, DM-free) exchange, scalar on-site terms, no trilinear
+    /// couplings and no active twist. The Zeeman term is checked separately.
+    bool cluster_embedding_is_exact() const {
+        if (cluster_exact_cache < 0) cluster_exact_cache = compute_cluster_embedding_is_exact() ? 1 : 0;
+        return cluster_exact_cache == 1;
+    }
+
+    bool compute_cluster_embedding_is_exact() const {
+        if (twist_active) return false;
+        for (size_t i = 0; i < lattice_size; ++i) {
+            if (!trilinear_partners[i].empty() || !onsite_scalar[i]) return false;
+        }
+        const size_t D = spin_dim;
+        for (size_t k = 0; k < bi_flat_partner.size(); ++k) {
+            const double* J = &bi_flat_J[k * bi_flat_D2];
+            const double c = J[0];
+            const double tol = 1e-13 * std::max(1.0, std::abs(c));
+            for (size_t a = 0; a < D; ++a)
+                for (size_t b = 0; b < D; ++b)
+                    if (std::abs(J[a * D + b] - (a == b ? c : 0.0)) > tol) return false;
+        }
+        return true;
+    }
+
+    bool has_nonzero_field() const {
+        for (const auto& B : field)
+            if (B.squaredNorm() > 0.0) return true;
+        return false;
     }
 
     /**
-     * Wolff cluster update - single cluster flip. Returns cluster size.
+     * Residual energy ΔE_true - ΔE_embedded of reflecting every site of the
+     * cluster `members` (flagged in `in_cluster`) about r. `proj` holds the
+     * pre-flip projections s_i = S_i·r. Spins are NOT modified.
+     */
+    double cluster_residual_energy(const vector<size_t>& members, const uint8_t* in_cluster,
+                                   const double* r, const double* proj, bool ghost) const {
+        const size_t D = spin_dim;
+        auto reflected = [&](size_t j, double* out) {
+            const double* S = spins[j].data();
+            for (size_t d = 0; d < D; ++d) out[d] = S[d] - 2.0 * proj[j] * r[d];
+        };
+        double dE_true = 0.0, dE_emb = 0.0;
+        double Si_new[MAX_SPIN_DIM], Pj[MAX_SPIN_DIM], Pj_new[MAX_SPIN_DIM];
+        for (size_t i : members) {
+            const double* Si = spins[i].data();
+            reflected(i, Si_new);
+            const double* B = field[i].data();
+            double B_r = 0.0;
+            for (size_t d = 0; d < D; ++d) B_r += B[d] * r[d];
+            dE_true += 2.0 * proj[i] * B_r;                       // Zeeman
+            if (ghost) dE_emb += 2.0 * proj[i] * B_r;
+            dE_true += onsite_energy(i, Si_new) - onsite_energy(i, Si);
+
+            const size_t bi_end = bi_flat_offset[i + 1];
+            for (size_t k = bi_flat_offset[i]; k < bi_end; ++k) {
+                const size_t j = bi_flat_partner[k];
+                const double* J = &bi_flat_J[k * bi_flat_D2];
+                std::memcpy(Pj, spins[j].data(), D * sizeof(double));
+                if (!in_cluster[j]) {
+                    // Boundary bond: (S_i' - S_i)^T J P_j = -2 s_i r^T J P_j.
+                    double rJP = 0.0, sj_t = 0.0;
+                    for (size_t a = 0; a < D; ++a) {
+                        double row = 0.0;
+                        for (size_t b = 0; b < D; ++b) row += J[a * D + b] * Pj[b];
+                        rJP += r[a] * row;
+                        sj_t += r[a] * Pj[a];
+                    }
+                    dE_true += -2.0 * proj[i] * rJP;
+                    dE_emb += -2.0 * embedded_coupling(k, r) * proj[i] * sj_t;
+                } else {
+                    // Internal bond, visited from both ends: half each time.
+                    reflected(j, Pj_new);
+                    double e_new = 0.0, e_old = 0.0;
+                    for (size_t a = 0; a < D; ++a) {
+                        double rn = 0.0, ro = 0.0;
+                        for (size_t b = 0; b < D; ++b) {
+                            rn += J[a * D + b] * Pj_new[b];
+                            ro += J[a * D + b] * Pj[b];
+                        }
+                        e_new += Si_new[a] * rn;
+                        e_old += Si[a] * ro;
+                    }
+                    dE_true += 0.5 * (e_new - e_old);
+                }
+            }
+
+            const size_t n_tri = trilinear_partners[i].size();
+            for (size_t n = 0; n < n_tri; ++n) {
+                const size_t p1 = trilinear_partners[i][n][0];
+                const size_t p2 = trilinear_partners[i][n][1];
+                const double m = 1.0 + (in_cluster[p1] ? 1.0 : 0.0) + (in_cluster[p2] ? 1.0 : 0.0);
+                double S1n[MAX_SPIN_DIM], S2n[MAX_SPIN_DIM];
+                const double* S1 = spins[p1].data();
+                const double* S2 = spins[p2].data();
+                if (in_cluster[p1]) reflected(p1, S1n); else std::memcpy(S1n, S1, D * sizeof(double));
+                if (in_cluster[p2]) reflected(p2, S2n); else std::memcpy(S2n, S2, D * sizeof(double));
+                const auto& T = trilinear_interaction[i][n];
+                double e_new = 0.0, e_old = 0.0;
+                for (size_t a = 0; a < D; ++a)
+                    for (size_t b = 0; b < D; ++b)
+                        for (size_t c = 0; c < D; ++c) {
+                            e_new += T[a](b, c) * Si_new[a] * S1n[b] * S2n[c];
+                            e_old += T[a](b, c) * Si[a] * S1[b] * S2[c];
+                        }
+                dE_true += (e_new - e_old) / m;
+            }
+        }
+        return dE_true - dE_emb;
+    }
+
+    /// Embedded-Ising cluster moves reflect spins about a plane of R^n, which is
+    /// not an isometry of CP^2: refuse them for qutrit (su3_cp2) spins.
+    void require_cluster_moves(const char* who) const {
+        if (su3_cp2)
+            throw std::invalid_argument(string(who) + ": cluster moves are not defined for SU(3) spins on CP^2 "
+                                        "(use local updates, or su3_mc_manifold = sphere)");
+    }
+
+    /**
+     * Wolff single-cluster update. Returns the number of spins flipped
+     * (0 if the cluster touched the ghost spin or was rejected by the
+     * residual filter).
      *
-     * Performance refactor (post-audit):
-     *  - Uses **persistent member buffers** (cluster_proj_buf,
-     *    cluster_in_cluster, cluster_stack_buf) instead of allocating
-     *    vector<double>(N) / vector<uint8_t>(N) on every call. For a
-     *    27 648-site pyrochlore at ~10⁵ Wolff updates this saves several GB
-     *    of cumulative malloc traffic and the corresponding TLB/page-fault
-     *    overhead.
-     *  - Inlined J·r·r as a 3×3×3 unrolled dot for spin_dim==3 to dodge
-     *    Eigen's dynamic matrix-vector dispatch on every neighbour visit.
-     *  - Spin reflection is in-place via raw double pointers.
+     * @param use_ghost_field  embed the Zeeman term as a coupling to a fixed
+     *        ghost spin (clusters bonded to it are not flipped); otherwise
+     *        the field enters the residual filter.
      */
     size_t wolff_update(double T, bool use_ghost_field = false) {
+        require_cluster_moves("wolff_update");
         if (T <= 0) return 0;
-
         const double beta = 1.0 / T;
 
         const size_t seed = random_int_lehman(lattice_size);
         SpinVector r = random_unit_vector();
         const double* r_data = r.data();
 
-        // Reuse persistent buffers (allocate-on-grow semantics).
         if (cluster_proj_buf.size()   < lattice_size) cluster_proj_buf.resize(lattice_size);
         if (cluster_in_cluster.size() < lattice_size) cluster_in_cluster.assign(lattice_size, 0);
         else std::fill(cluster_in_cluster.begin(), cluster_in_cluster.begin() + lattice_size, 0);
         cluster_stack_buf.clear();
-        if (cluster_stack_buf.capacity() < lattice_size / 8 + 16)
-            cluster_stack_buf.reserve(lattice_size / 8 + 16);
+        cluster_members_buf.clear();
 
-        // Precompute projections S_i · r (sequential for cache locality).
         for (size_t i = 0; i < lattice_size; ++i) {
             const double* S = spins[i].data();
             double acc = 0.0;
@@ -3075,132 +2750,85 @@ public:
         bool attached_to_ghost = false;
         cluster_in_cluster[seed] = 1;
         cluster_stack_buf.push_back(seed);
+        cluster_members_buf.push_back(seed);
 
         while (!cluster_stack_buf.empty()) {
             const size_t i = cluster_stack_buf.back();
             cluster_stack_buf.pop_back();
+            const double s_i = cluster_proj_buf[i];
 
-            const size_t n_bi = bilinear_partners[i].size();
-            for (size_t n = 0; n < n_bi; ++n) {
-                const size_t j = bilinear_partners[i][n];
+            const size_t bi_end = bi_flat_offset[i + 1];
+            for (size_t k = bi_flat_offset[i]; k < bi_end; ++k) {
+                const size_t j = bi_flat_partner[k];
                 if (cluster_in_cluster[j]) continue;
-
-                // r · J · r  (scalar coupling along the reflection plane normal)
-                const auto& J = bilinear_interaction[i][n];
-                double K_r = 0.0;
-                for (size_t a = 0; a < spin_dim; ++a) {
-                    double row = 0.0;
-                    for (size_t b = 0; b < spin_dim; ++b) row += J(a, b) * r_data[b];
-                    K_r += r_data[a] * row;
-                }
-                if (K_r <= 0.0) continue;
-
-                // Partner projection along r, including twist BC.
-                double proj_j;
-                const auto& wrap = bilinear_wrap_dir[i][n];
-                if (spin_dim == 3 && (wrap[0] != 0 || wrap[1] != 0 || wrap[2] != 0)) {
-                    double tw[3] = { spins[j].data()[0], spins[j].data()[1], spins[j].data()[2] };
-                    for (size_t dim = 0; dim < 3; ++dim) {
-                        if (wrap[dim] == 0) continue;
-                        double tmp[3] = {0,0,0};
-                        if (wrap[dim] > 0) {
-                            for (size_t d = 0; d < 3; ++d)
-                                tmp[d] = twist_matrices[dim](d,0)*tw[0]
-                                       + twist_matrices[dim](d,1)*tw[1]
-                                       + twist_matrices[dim](d,2)*tw[2];
-                        } else {
-                            for (size_t d = 0; d < 3; ++d)
-                                tmp[d] = twist_matrices[dim](0,d)*tw[0]
-                                       + twist_matrices[dim](1,d)*tw[1]
-                                       + twist_matrices[dim](2,d)*tw[2];
-                        }
-                        tw[0]=tmp[0]; tw[1]=tmp[1]; tw[2]=tmp[2];
-                    }
-                    proj_j = tw[0]*r_data[0] + tw[1]*r_data[1] + tw[2]*r_data[2];
-                } else {
-                    proj_j = cluster_proj_buf[j];
-                }
-
-                const double prod = cluster_proj_buf[i] * proj_j;
-                if (prod <= 0.0) continue;
-                const double P_add = 1.0 - std::exp(-2.0 * beta * K_r * prod);
-                if (random_double_lehman(0.0, 1.0) < P_add) {
+                const double x = embedded_coupling(k, r_data) * s_i * cluster_proj_buf[j];
+                if (x >= 0.0) continue;  // unsatisfied (or non-embedded) bond
+                if (random_double_lehman(0.0, 1.0) < 1.0 - std::exp(2.0 * beta * x)) {
                     cluster_in_cluster[j] = 1;
                     cluster_stack_buf.push_back(j);
+                    cluster_members_buf.push_back(j);
                 }
             }
 
-            if (use_ghost_field) {
-                // Use field·field via raw pointer to skip Eigen .norm() temp.
+            if (use_ghost_field && !attached_to_ghost) {
                 const double* B = field[i].data();
-                double Bnorm_sq = 0.0;
-                for (size_t d = 0; d < spin_dim; ++d) Bnorm_sq += B[d] * B[d];
-                if (Bnorm_sq > 1e-20) {
-                    double K_field = 0.0;
-                    for (size_t d = 0; d < spin_dim; ++d) K_field += r_data[d] * B[d];
-                    const double prod = K_field * cluster_proj_buf[i];
-                    if (prod > 0.0) {
-                        const double P_ghost = 1.0 - std::exp(-beta * std::abs(prod));
-                        if (random_double_lehman(0.0, 1.0) < P_ghost) {
-                            attached_to_ghost = true;
-                        }
-                    }
-                }
+                double B_r = 0.0;
+                for (size_t d = 0; d < spin_dim; ++d) B_r += B[d] * r_data[d];
+                const double x_g = -B_r * s_i;   // Zeeman energy of the embedded spin
+                if (x_g < 0.0 && random_double_lehman(0.0, 1.0) < 1.0 - std::exp(2.0 * beta * x_g))
+                    attached_to_ghost = true;
             }
         }
+        if (attached_to_ghost) return 0;
 
-        size_t cluster_size = 0;
-        if (!attached_to_ghost) {
-            for (size_t i = 0; i < lattice_size; ++i) {
-                if (cluster_in_cluster[i]) {
-                    double* S = spins[i].data();
-                    const double two_proj = 2.0 * cluster_proj_buf[i];
-                    for (size_t d = 0; d < spin_dim; ++d) S[d] -= two_proj * r_data[d];
-                    ++cluster_size;
-                }
+        double dE_res = 0.0;
+        if (!cluster_embedding_is_exact()) {
+            dE_res = cluster_residual_energy(cluster_members_buf, cluster_in_cluster.data(),
+                                             r_data, cluster_proj_buf.data(), use_ghost_field);
+        } else if (!use_ghost_field) {
+            // Exact embedding: only the Zeeman term is left, O(|C|).
+            for (size_t i : cluster_members_buf) {
+                const double* B = field[i].data();
+                double B_r = 0.0;
+                for (size_t d = 0; d < spin_dim; ++d) B_r += B[d] * r_data[d];
+                dE_res += 2.0 * cluster_proj_buf[i] * B_r;
             }
         }
+        if (dE_res > 0.0 && random_double_lehman(0.0, 1.0) >= std::exp(-beta * dE_res)) return 0;
 
-        return cluster_size;
+        for (size_t i : cluster_members_buf) {
+            double* S = spins[i].data();
+            const double two_proj = 2.0 * cluster_proj_buf[i];
+            for (size_t d = 0; d < spin_dim; ++d) S[d] -= two_proj * r_data[d];
+        }
+        return cluster_members_buf.size();
     }
 
     /**
      * Generate random unit vector
      */
     SpinVector random_unit_vector() const {
-        SpinVector v = const_cast<Lattice*>(this)->gen_random_spin(1.0);
-        double norm = v.norm();
-        if (norm < 1e-10) {
-            v = SpinVector::Zero(spin_dim);
-            v(0) = 1.0;
-            return v;
-        }
-        return v / norm;
+        SpinVector v(spin_dim);
+        gen_random_spin_into(v.data(), 1.0f);
+        return v;
     }
 
     /**
-     * Swendsen-Wang sweep - build and flip all clusters.
-     * Returns number of clusters flipped.
-     *
-     * Performance refactor (post-audit):
-     *  - Persistent Union-Find buffers (uf_parent, uf_size, uf_forbid_flip,
-     *    uf_flip_root) reused across calls — was four `vector<...>(N)` per
-     *    sweep.
-     *  - **Iterative** path-compression `find()` (was a recursive
-     *    `std::function<int(int)>` lambda → up to N stack frames + virtual
-     *    indirection per call; clang/gcc can't inline through std::function).
-     *    Two-pass iterative compression is the textbook implementation.
-     *  - Inlined r·J·r and r·field via raw pointers.
-     *  - In-place spin reflection (no Eigen temporaries).
+     * Swendsen-Wang sweep: build all FK clusters of the embedded Ising model
+     * and propose flipping each with probability 1/2 (clusters bonded to the
+     * ghost spin are frozen). For non-embeddable Hamiltonians each proposed
+     * flip is filtered sequentially with min(1, exp(-β ΔE_res)), which is
+     * exact because a cluster flip leaves the FK bond weights invariant.
+     * Returns the number of clusters flipped.
      */
     size_t swendsen_wang_sweep(double T, bool use_ghost_field = false) {
+        require_cluster_moves("swendsen_wang_sweep");
         if (T <= 0) return 0;
 
         const double beta = 1.0 / T;
         SpinVector r = random_unit_vector();
         const double* r_data = r.data();
 
-        // Persistent buffers
         if (cluster_proj_buf.size() < lattice_size) cluster_proj_buf.resize(lattice_size);
         if (uf_parent.size()        < lattice_size) uf_parent.resize(lattice_size);
         if (uf_size.size()          < lattice_size) uf_size.resize(lattice_size);
@@ -3212,7 +2840,6 @@ public:
         std::iota(uf_parent.begin(), uf_parent.begin() + lattice_size, 0);
         std::fill(uf_size.begin(), uf_size.begin() + lattice_size, 1);
 
-        // Precompute projections
         for (size_t i = 0; i < lattice_size; ++i) {
             const double* S = spins[i].data();
             double acc = 0.0;
@@ -3220,11 +2847,9 @@ public:
             cluster_proj_buf[i] = acc;
         }
 
-        // Iterative path-compression find (two-pass).
         auto find_root = [&](int x) noexcept -> int {
             int root = x;
             while (uf_parent[root] != root) root = uf_parent[root];
-            // Path compression
             while (uf_parent[x] != root) {
                 int next = uf_parent[x];
                 uf_parent[x] = root;
@@ -3232,93 +2857,84 @@ public:
             }
             return root;
         };
-
         auto unite = [&](int a, int b) noexcept {
             a = find_root(a);
             b = find_root(b);
             if (a == b) return;
             if (uf_size[a] < uf_size[b]) std::swap(a, b);
             uf_parent[b] = a;
-            uf_size[a]  += uf_size[b];
+            uf_size[a] += uf_size[b];
         };
 
-        // Build clusters via bond percolation.
+        // Bond percolation: each bond once (j > i), satisfied bonds only.
         for (size_t i = 0; i < lattice_size; ++i) {
-            const size_t n_bi = bilinear_partners[i].size();
-            for (size_t n = 0; n < n_bi; ++n) {
-                const size_t j = bilinear_partners[i][n];
-                if (j <= i) continue;  // each bond once
-
-                const auto& J = bilinear_interaction[i][n];
-                double K_r = 0.0;
-                for (size_t a = 0; a < spin_dim; ++a) {
-                    double row = 0.0;
-                    for (size_t b = 0; b < spin_dim; ++b) row += J(a, b) * r_data[b];
-                    K_r += r_data[a] * row;
-                }
-                if (K_r <= 0.0) continue;
-
-                double proj_j;
-                const auto& wrap = bilinear_wrap_dir[i][n];
-                if (spin_dim == 3 && (wrap[0] != 0 || wrap[1] != 0 || wrap[2] != 0)) {
-                    double tw[3] = { spins[j].data()[0], spins[j].data()[1], spins[j].data()[2] };
-                    for (size_t dim = 0; dim < 3; ++dim) {
-                        if (wrap[dim] == 0) continue;
-                        double tmp[3] = {0,0,0};
-                        if (wrap[dim] > 0) {
-                            for (size_t d = 0; d < 3; ++d)
-                                tmp[d] = twist_matrices[dim](d,0)*tw[0]
-                                       + twist_matrices[dim](d,1)*tw[1]
-                                       + twist_matrices[dim](d,2)*tw[2];
-                        } else {
-                            for (size_t d = 0; d < 3; ++d)
-                                tmp[d] = twist_matrices[dim](0,d)*tw[0]
-                                       + twist_matrices[dim](1,d)*tw[1]
-                                       + twist_matrices[dim](2,d)*tw[2];
-                        }
-                        tw[0]=tmp[0]; tw[1]=tmp[1]; tw[2]=tmp[2];
-                    }
-                    proj_j = tw[0]*r_data[0] + tw[1]*r_data[1] + tw[2]*r_data[2];
-                } else {
-                    proj_j = cluster_proj_buf[j];
-                }
-
-                const double prod = cluster_proj_buf[i] * proj_j;
-                if (prod <= 0.0) continue;
-                const double P_bond = 1.0 - std::exp(-2.0 * beta * K_r * prod);
-                if (random_double_lehman(0.0, 1.0) < P_bond) {
+            const size_t bi_end = bi_flat_offset[i + 1];
+            for (size_t k = bi_flat_offset[i]; k < bi_end; ++k) {
+                const size_t j = bi_flat_partner[k];
+                if (j <= i) continue;
+                const double x = embedded_coupling(k, r_data) * cluster_proj_buf[i] * cluster_proj_buf[j];
+                if (x >= 0.0) continue;
+                if (random_double_lehman(0.0, 1.0) < 1.0 - std::exp(2.0 * beta * x))
                     unite(static_cast<int>(i), static_cast<int>(j));
-                }
             }
         }
 
-        // Ghost bonds (prevent flipping clusters with strong field overlap).
         if (use_ghost_field) {
             for (size_t i = 0; i < lattice_size; ++i) {
                 const double* B = field[i].data();
-                double Bnorm_sq = 0.0;
-                for (size_t d = 0; d < spin_dim; ++d) Bnorm_sq += B[d] * B[d];
-                if (Bnorm_sq <= 1e-20) continue;
-                double K_field = 0.0;
-                for (size_t d = 0; d < spin_dim; ++d) K_field += r_data[d] * B[d];
-                const double prod = K_field * cluster_proj_buf[i];
-                if (prod <= 0.0) continue;
-                const double P_ghost = 1.0 - std::exp(-beta * std::abs(prod));
-                if (random_double_lehman(0.0, 1.0) < P_ghost) {
+                double B_r = 0.0;
+                for (size_t d = 0; d < spin_dim; ++d) B_r += B[d] * r_data[d];
+                const double x_g = -B_r * cluster_proj_buf[i];
+                if (x_g < 0.0 && random_double_lehman(0.0, 1.0) < 1.0 - std::exp(2.0 * beta * x_g))
                     uf_forbid_flip[find_root(static_cast<int>(i))] = 1;
-                }
             }
         }
 
-        // Decide per-root flip with probability 1/2.
         for (size_t i = 0; i < lattice_size; ++i) {
             const int root = find_root(static_cast<int>(i));
-            if (static_cast<int>(i) == root && !uf_forbid_flip[root]) {
+            if (static_cast<int>(i) == root && !uf_forbid_flip[root])
                 uf_flip_root[root] = (random_double_lehman(0.0, 1.0) < 0.5) ? 1 : 0;
-            }
         }
 
-        // Apply flips and count flipped roots.
+        const bool exact = cluster_embedding_is_exact() && (use_ghost_field || !has_nonzero_field());
+        if (!exact) {
+            // Group members by root (counting sort), then filter each
+            // proposed flip against the current configuration.
+            if (cluster_in_cluster.size() < lattice_size) cluster_in_cluster.assign(lattice_size, 0);
+            else std::fill(cluster_in_cluster.begin(), cluster_in_cluster.begin() + lattice_size, 0);
+            vector<size_t> offset(lattice_size + 1, 0), order(lattice_size);
+            for (size_t i = 0; i < lattice_size; ++i) ++offset[find_root(static_cast<int>(i)) + 1];
+            for (size_t i = 0; i < lattice_size; ++i) offset[i + 1] += offset[i];
+            vector<size_t> cursor(offset.begin(), offset.end() - 1);
+            for (size_t i = 0; i < lattice_size; ++i) order[cursor[find_root(static_cast<int>(i))]++] = i;
+
+            size_t flipped = 0;
+            for (size_t root = 0; root < lattice_size; ++root) {
+                if (!uf_flip_root[root]) continue;
+                cluster_members_buf.assign(order.begin() + offset[root], order.begin() + offset[root + 1]);
+                for (size_t i : cluster_members_buf) cluster_in_cluster[i] = 1;
+                // Projections of the current (partially updated) configuration.
+                for (size_t i : cluster_members_buf) {
+                    const double* S = spins[i].data();
+                    double acc = 0.0;
+                    for (size_t d = 0; d < spin_dim; ++d) acc += S[d] * r_data[d];
+                    cluster_proj_buf[i] = acc;
+                }
+                const double dE_res = cluster_residual_energy(cluster_members_buf, cluster_in_cluster.data(),
+                                                              r_data, cluster_proj_buf.data(), use_ghost_field);
+                const bool accept = dE_res <= 0.0 || random_double_lehman(0.0, 1.0) < std::exp(-beta * dE_res);
+                for (size_t i : cluster_members_buf) {
+                    cluster_in_cluster[i] = 0;
+                    if (!accept) continue;
+                    double* S = spins[i].data();
+                    const double two_proj = 2.0 * cluster_proj_buf[i];
+                    for (size_t d = 0; d < spin_dim; ++d) S[d] -= two_proj * r_data[d];
+                }
+                if (accept) ++flipped;
+            }
+            return flipped;
+        }
+
         size_t flipped_clusters = 0;
         for (size_t i = 0; i < lattice_size; ++i) {
             const int root = find_root(static_cast<int>(i));
@@ -3329,7 +2945,6 @@ public:
                 if (static_cast<int>(i) == root) ++flipped_clusters;
             }
         }
-
         return flipped_clusters;
     }
 
@@ -3345,39 +2960,74 @@ public:
     }
 
     /**
-     * Deterministic sweep: align each spin antiparallel to its local field
-     * This is a zero-temperature relaxation step that randomly selects sites
+     * Zero-temperature block-coordinate descent: visit every site in order
+     * and replace S_i by the exact minimiser of E with all other spins held
+     * fixed. For a linear local energy that is S_i = -s g/|g|; with an
+     * anisotropic on-site term S^T A S it is the trust-region solution of
+     * `minimize_quadratic_on_sphere`. Each step can only lower the energy,
+     * so repeated sweeps converge monotonically to a local minimum.
+     *
+     * (The previous version set S_i = -s H/|H| with H including 2 A S_i,
+     * a fixed-point iteration that can climb in energy — it drove an
+     * easy-plane model from E/N = -0.62 to +0.73 — and drew sites with
+     * replacement, looping forever if every local field vanished.)
+     *
+     * Returns the largest change |ΔS_i| of the last sweep.
      */
-    void deterministic_sweep(size_t num_sweeps) {
+    double deterministic_sweep(size_t num_sweeps = 1) {
+        const double s = double(spin_length);
+        double max_change = 0.0;
+        double g[MAX_SPIN_DIM], S_new[MAX_SPIN_DIM];
         for (size_t sweep = 0; sweep < num_sweeps; ++sweep) {
-            size_t count = 0;
-            while (count < lattice_size) {
-                size_t i = random_int_lehman(lattice_size);
-                SpinVector local_field = get_local_field(i);
-                double norm = local_field.norm();
-                
-                if (norm < 1e-15) {
-                    continue;
+            max_change = 0.0;
+            for (size_t i = 0; i < lattice_size; ++i) {
+                linear_field(i, spins_view(), g);
+                double* S = spins[i].data();
+                if (su3_cp2) {
+                    if (onsite_scalar[i]) {
+                        classical_spin::su3::ground_state_cp2(g, S_new);
+                    } else {
+                        // Ground state of the on-site term linearised at S, kept
+                        // only if it lowers the local energy (monotone descent).
+                        double h[8];
+                        const Eigen::Map<const Eigen::VectorXd> Sv(S, 8);
+                        const Eigen::VectorXd AS = onsite_interaction[i] * Sv;
+                        for (int a = 0; a < 8; ++a) h[a] = g[a] + 2.0 * AS(a);
+                        classical_spin::su3::ground_state_cp2(h, S_new);
+                        double e_new = onsite_energy(i, S_new), e_old = onsite_energy(i, S);
+                        for (int a = 0; a < 8; ++a) { e_new += g[a] * S_new[a]; e_old += g[a] * S[a]; }
+                        if (!(e_new < e_old)) continue;
+                    }
+                } else if (onsite_scalar[i]) {
+                    double norm = 0.0;
+                    for (size_t d = 0; d < spin_dim; ++d) norm += g[d] * g[d];
+                    norm = std::sqrt(norm);
+                    if (norm < 1e-300) continue;  // no torque: leave the spin
+                    for (size_t d = 0; d < spin_dim; ++d) S_new[d] = -s * g[d] / norm;
                 } else {
-                    spins[i] = -local_field / norm * spin_length;
+                    minimize_quadratic_on_sphere(onsite_interaction[i], g, s, S, S_new, spin_dim);
                 }
-                count++;
+                double change = 0.0;
+                for (size_t d = 0; d < spin_dim; ++d) change += (S_new[d] - S[d]) * (S_new[d] - S[d]);
+                max_change = std::max(max_change, std::sqrt(change));
+                std::memcpy(S, S_new, spin_dim * sizeof(double));
             }
         }
+        return max_change;
     }
 
     /**
-     * Zero-temperature greedy quench with convergence check
+     * Zero-temperature quench to a local minimum: repeat descent sweeps
+     * until the energy change per sweep falls below rel_tol·|E| and no spin
+     * moves by more than sqrt(rel_tol)·s.
      */
     void greedy_quench(double rel_tol = 1e-12, size_t max_sweeps = 10000) {
-        double E_prev = total_energy(spins);
-        
+        double E_prev = total_energy();
         for (size_t sweep = 0; sweep < max_sweeps; ++sweep) {
-            deterministic_sweep(1);
-            
-            // Check convergence
-            double E_curr = total_energy(spins);
-            if (std::abs(E_curr - E_prev) <= rel_tol * (std::abs(E_prev) + 1e-18)) {
+            const double max_change = deterministic_sweep(1);
+            const double E_curr = total_energy();
+            if (std::abs(E_curr - E_prev) <= rel_tol * (std::abs(E_prev) + 1e-18) &&
+                max_change <= std::sqrt(rel_tol) * double(spin_length)) {
                 break;
             }
             E_prev = E_curr;
@@ -3671,35 +3321,35 @@ public:
     // ============================================================
 
     /**
-     * Parallel tempering with MPI
-     * Collects: energy, specific heat, sublattice magnetizations, and cross-correlations
-     * All with binning analysis for error estimation
-     * 
-     * @param temp              Temperature ladder (one per MPI rank)
-     * @param n_anneal          Number of equilibration sweeps
-     * @param n_measure         Number of measurement sweeps
-     * @param overrelaxation_rate Apply overrelaxation every N sweeps (0 = disabled)
-     * @param swap_rate         Attempt replica exchange every N sweeps (used when sweeps_per_temp is empty)
-     * @param probe_rate        Record observables every N sweeps
-     * @param dir_name          Output directory
-     * @param rank_to_write     List of ranks that should write output (-1 = all)
-     * @param gaussian_move     Use Gaussian moves (true) or uniform (false)
-     * @param comm              MPI communicator (default: MPI_COMM_WORLD)
-     * @param verbose           If true, save spin configurations
-     * @param accumulate_correlations  If true, accumulate real-space correlations for S(q)
-     * @param n_bond_types      Number of bond types for dimer correlations (default: 3)
-     * @param sweeps_per_temp   Bittner adaptive sweep schedule: sweeps between exchanges per temperature.
-     *                          If non-empty, overrides swap_rate. Each rank does sweeps_per_temp[rank] MC
-     *                          sweeps between exchange attempts, adapting to local autocorrelation time.
-     *                          Computed by generate_optimized_temperature_grid[_mpi].
+     * Parallel tempering (one replica per rank of `comm`) on the shared engine
+     * mc::run_parallel_tempering: deterministic even/odd replica exchange with
+     * labelled replicas (round trips, f(T), per-edge acceptance), proposal
+     * width adapted per temperature while equilibrating and frozen while
+     * measuring, Gamma-method / jackknife statistics.
+     *
+     * @param temp              Temperature ladder, one per rank, strictly increasing
+     * @param n_anneal          Equilibration MC steps
+     * @param n_measure         Measurement MC steps
+     * @param overrelaxation_rate k > 0: one overrelaxation sweep per step and a local
+     *                          sweep every k-th step (as perform_mc_sweeps); 0: local sweeps only
+     * @param swap_rate         MC steps between exchange rounds (0 = no exchanges)
+     * @param probe_rate        MC steps between measurements
+     * @param dir_name          Output directory ("" = no files)
+     * @param rank_to_write     Ranks writing per-temperature files (-1 = all)
+     * @param gaussian_move     Adaptive Gaussian proposals (also selected by local_update)
+     * @param comm              MPI communicator
+     * @param verbose           Unused (kept for source compatibility)
+     * @param accumulate_correlations  Accumulate spin and nearest-shell dimer correlations
+     *                          (create_correlation_accumulator) into rank_dir/correlations_T*.h5
+     * @param n_bond_types      Ignored (bond classes come from the unit cell)
+     * @return per-rank and whole-ladder statistics (see mc::PTResult)
      */
-    void parallel_tempering(vector<double> temp, size_t n_anneal, size_t n_measure,
+    mc::PTResult parallel_tempering(vector<double> temp, size_t n_anneal, size_t n_measure,
                            size_t overrelaxation_rate, size_t swap_rate, size_t probe_rate,
                            string dir_name, const vector<int>& rank_to_write,
                            bool gaussian_move = true, MPI_Comm comm = MPI_COMM_WORLD,
                            bool verbose = false, bool accumulate_correlations = false,
-                           size_t n_bond_types = 3,
-                           const vector<size_t>& sweeps_per_temp = {});
+                           size_t n_bond_types = 3);
     
     /**
      * Save kagome order parameters to HDF5 file (pyrochlore patch)
@@ -3718,254 +3368,119 @@ public:
                                        const vector<Eigen::Matrix3d>& nematic_global) const;
     
     /**
-     * Internal helper to accumulate correlations (avoids name conflict with parameter)
+     * One sample of the current configuration into both channels of `acc`
+     * (spin correlations, and dimer correlations when it has bond classes).
      */
     void accumulate_correlations_internal(RealSpaceCorrelationAccumulator& acc) const {
-        // Define site-to-sublattice mapping
-        auto site_to_sublattice = [this](size_t site) -> size_t {
-            return site % N_atoms;
-        };
-        
-        // Define site-to-cell mapping
-        auto site_to_cell = [this](size_t site) -> array<size_t, 3> {
-            size_t cell_idx = site / N_atoms;
-            size_t n3 = cell_idx % dim3;
-            size_t n2 = (cell_idx / dim3) % dim2;
-            size_t n1 = cell_idx / (dim2 * dim3);
-            return {n1, n2, n3};
-        };
-        
-        // Accumulate spin-spin correlations
-        acc.accumulate_spin_correlations(spins, site_to_sublattice, site_to_cell);
-        
-        // Accumulate dimer-dimer correlations (extracts bonds from bilinear_partners)
-        accumulate_dimer_correlations(acc);
+        acc.add_sample(spins);
     }
 
     /**
-     * Attempt replica exchange between neighboring temperatures
-     * @param comm MPI communicator to use (default: MPI_COMM_WORLD)
+     * Tune the temperature ladder with the replica chain (one replica per rank,
+     * collective): rounds of doubling length measure per-edge rejection (and
+     * the label flow f(T)) and move the interior temperatures — by default to
+     * equal rejection (non-reversible PT schedule, Syed et al., JRSS-B 84, 321
+     * (2022)), or by the Katzgraber et al. flow feedback. The MC step follows
+     * the same schedule as parallel_tempering(), and each rank ends with a
+     * replica equilibrated near its tuned temperature.
      */
-    int attempt_replica_exchange(int rank, int size, const vector<double>& temp,
-                                double curr_Temp, size_t swap_parity, MPI_Comm comm = MPI_COMM_WORLD);
+    mc::LadderTuningResult tune_temperature_ladder(const mc::LadderTuningOptions& options,
+                                                   size_t overrelaxation_rate, bool gaussian_move,
+                                                   MPI_Comm comm = MPI_COMM_WORLD);
 
-    /**
-     * Estimate sampling interval using autocorrelation
-     */
-    size_t estimate_sampling_interval(double curr_Temp, bool gaussian_move, double& sigma,
-                                     size_t overrelaxation_rate, size_t n_measure,
-                                     size_t probe_rate, int rank);
-
-    /**
-     * Gather and save statistics (root process)
-     */
-    void gather_and_save_statistics(int rank, int size, double curr_Temp,
-                                   const vector<double>& energies,
-                                   const vector<SpinVector>& magnetizations,
-                                   vector<double>& heat_capacity, vector<double>& dHeat,
-                                   const vector<double>& temp, const string& dir_name,
-                                   const vector<int>& rank_to_write,
-                                   size_t n_anneal, size_t n_measure,
-                                   double curr_accept, int swap_accept,
-                                   size_t swap_rate, size_t overrelaxation_rate,
-                                   size_t probe_rate, MPI_Comm comm = MPI_COMM_WORLD);
-
-    /**
-     * Gather and save comprehensive statistics with binning analysis (MPI version)
-     * Includes: energy, specific heat, sublattice magnetizations, cross-correlations
-     * @param comm MPI communicator to use (default: MPI_COMM_WORLD)
-     */
-    void gather_and_save_statistics_comprehensive(int rank, int size, double curr_Temp,
-                                   const vector<double>& energies,
-                                   const vector<SpinVector>& magnetizations,
-                                   const vector<vector<SpinVector>>& sublattice_mags,
-                                   vector<double>& heat_capacity, vector<double>& dHeat,
-                                   const vector<double>& temp, const string& dir_name,
-                                   const vector<int>& rank_to_write,
-                                   size_t n_anneal, size_t n_measure,
-                                   double curr_accept, int swap_accept,
-                                   size_t swap_rate, size_t overrelaxation_rate,
-                                   size_t probe_rate, MPI_Comm comm = MPI_COMM_WORLD,
-                                   bool verbose = false);
+    /// Geometric ladder T_i = T_min (T_max/T_min)^(i/(R-1)) (delegates to mc::).
+    static vector<double> generate_geometric_temperature_ladder(double Tmin, double Tmax, size_t R) {
+        return mc::generate_geometric_temperature_ladder(Tmin, Tmax, R);
+    }
 
     // ============================================================
-    // TEMPERATURE LADDER OPTIMIZATION
-    // Based on:
-    //   Katzgraber et al., J. Stat. Mech. P03018 (2006) [arXiv:cond-mat/0602085]
-    //     - Feedback-optimized temperature placement (Δβ_i ∝ 1/f_i)
-    //   Bittner et al., Phys. Rev. Lett. 101, 130603 (2008) [arXiv:0809.0571]
-    //     - Temperature-dependent sweep schedule (n_sweeps_i ∝ τ_int(T_i))
+    // SPIN DYNAMICS  (implementation: src/core/lattice_md.cpp)
+    //
+    // Equation of motion (γ = ħ = 1):
+    //
+    //   dS_i/dt = g [S_i × B_i - (α/|S_i|) S_i × (S_i × B_i)],
+    //   B_i     = -∂E/∂S_i + B_drive(t, i),
+    //
+    // with g = 1 (damping_form Landau-Lifshitz, λ = alpha_gilbert, default) or
+    // g = 1/(1 + α²) (Gilbert form). For
+    // spin_dim = 8 (SU(3)) × is the structure-constant product
+    // (a × b)_i = f_ijk a_j b_k; the damping term keeps its double-bracket
+    // form and still dissipates, dE/dt = -(α/|S|) |∂E/∂S × S|² <= 0, while
+    // conserving |S|. No other spin dimension has a Lie-algebra cross
+    // product, so the dynamics drivers reject them.
+    //
+    // Every driver samples on an exact grid t_k = t0 + k dt
+    // (dynamics/time_grid.h) and takes the drive as an explicit, immutable
+    // DriveSchedule (dynamics/drive.h): the lattice itself is never mutated
+    // by a trajectory, so concurrent trajectories can share one instance.
     // ============================================================
 
-    /**
-     * Generate optimized temperature grid for parallel tempering
-     * 
-     * Combines two key algorithms:
-     * 
-     * 1. Katzgraber et al. (2006) feedback-optimized temperature placement:
-     *    - Measure the "current fraction" f_i at each edge (fraction of replicas
-     *      that make full round trips passing through edge i).
-     *    - In practice, f_i ∝ A_i (acceptance rate at edge i) for uniform swap rates.
-     *    - The feedback rule adjusts Δβ_i ∝ A_i: edges with HIGH acceptance get
-     *      MORE β-spacing, edges with LOW acceptance get LESS spacing (denser temps).
-     *    - This concentrates temperatures at bottlenecks (e.g., phase transitions).
-     *    - Minimizes round-trip time τ_rt = (Σ_i 1/f_i)².
-     * 
-     * 2. Bittner et al. (2008) temperature-dependent sweep schedule:
-     *    - After optimizing the temperature grid, measure the canonical
-     *      autocorrelation time τ_int(T) at each temperature.
-     *    - Set the number of MC sweeps between exchange attempts proportional
-     *      to τ_int(T_i): n_sweeps_i = n_base × τ_int(T_i) / min(τ_int).
-     *    - This ensures each replica is decorrelated before attempting an exchange,
-     *      dramatically reducing round-trip time at critical temperatures.
-     * 
-     * @param Tmin              Minimum (coldest) temperature
-     * @param Tmax              Maximum (hottest) temperature  
-     * @param R                 Number of replicas (temperatures)
-     * @param warmup_sweeps     MC sweeps for initial equilibration per replica
-     * @param sweeps_per_iter   MC sweeps per feedback iteration
-     * @param feedback_iters    Number of feedback optimization iterations
-     * @param gaussian_move     Use Gaussian moves (true) or uniform (false)
-     * @param overrelaxation_rate  Apply overrelaxation every N sweeps (0 = disabled)
-     * @param target_acceptance Target acceptance rate (default: 0.5 per Katzgraber)
-     * @param convergence_tol   Convergence tolerance for acceptance rate uniformity
-     * @return OptimizedTempGridResult containing temperatures, sweep schedule, diagnostics
-     */
-    OptimizedTempGridResult generate_optimized_temperature_grid(
-        double Tmin, double Tmax, size_t R,
-        size_t warmup_sweeps = 500,
-        size_t sweeps_per_iter = 500,
-        size_t feedback_iters = 20,
-        bool gaussian_move = false,
-        size_t overrelaxation_rate = 0,
-        double target_acceptance = 0.5,
-        double convergence_tol = 0.05);
+    using DriveSchedule = classical_spin::dynamics::DriveSchedule;
+    using Pulse = classical_spin::dynamics::Pulse;
+    using TimeGrid = classical_spin::dynamics::TimeGrid;
+
+    /** One (t, [M_staggered_global, M_local, M_global]) sample per grid point. */
+    using PumpProbeTrajectory = vector<pair<double, array<SpinVector, 3>>>;
+
+    /** Integrator choice and accuracy of one trajectory. */
+    struct DynamicsSettings {
+        string method = "dopri5";  ///< any name accepted by parse_ode_method (dynamics/ode_method.h)
+        double dt = 0.01;          ///< step (fixed-step and geometric methods) or initial step (adaptive)
+        double abs_tol = 1e-8;     ///< error-controlled methods only
+        double rel_tol = 1e-8;
+        double max_dt = 0.0;       ///< error-controlled step cap, 0 = none
+    };
+
+    /** Observer of integrate_on_grid: configuration x at sample k, t = grid[k]. */
+    using GridObserver = std::function<void(const double* x, size_t k, double t)>;
 
     /**
-     * Legacy wrapper for backward compatibility
-     * Calls the Katzgraber/Bittner-optimized algorithm with default 50% acceptance target
+     * Right-hand side of the equation of motion for the flat state x
+     * (lattice_size * spin_dim values) under an explicit drive.
      */
-    vector<double> optimize_temperature_ladder_roundtrip(
-        double Tmin, double Tmax, size_t R,
-        size_t warmup_sweeps = 200,
-        size_t sweeps_per_iter = 200,
-        size_t feedback_iters = 10,
-        bool gaussian_move = false,
-        size_t overrelaxation_rate = 0) {
-        
-        OptimizedTempGridResult result = generate_optimized_temperature_grid(
-            Tmin, Tmax, R,
-            warmup_sweeps, sweeps_per_iter, feedback_iters,
-            gaussian_move, overrelaxation_rate,
-            0.5,   // Katzgraber optimal for uniform acceptance
-            0.05   // 5% convergence tolerance
-        );
-        return result.temperatures;
+    void landau_lifshitz_rhs(const double* x, double* dxdt, double t, const DriveSchedule& drive) const;
+
+    /** landau_lifshitz_rhs with the drive installed by set_pulse(). */
+    void landau_lifshitz_flat(const double* state_flat, double* dsdt_flat, double t) const {
+        landau_lifshitz_rhs(state_flat, dsdt_flat, t, active_drive);
     }
 
-    /**
-     * MPI-distributed temperature grid optimization
-     * 
-     * This version distributes replicas across MPI ranks, same as the main PT simulation.
-     * Each rank handles exactly one replica, making it R times faster than the serial version.
-     * 
-     * Combines:
-     *   Katzgraber et al. (2006) - feedback-optimized temperature placement (Δβ_i ∝ A_i)
-     *   Bittner et al. (2008) - temperature-dependent sweep schedule (n_i ∝ τ_int(T_i))
-     * 
-     * @param Tmin              Minimum (coldest) temperature
-     * @param Tmax              Maximum (hottest) temperature  
-     * @param warmup_sweeps     MC sweeps for initial equilibration
-     * @param sweeps_per_iter   MC sweeps per feedback iteration
-     * @param feedback_iters    Number of feedback optimization iterations
-     * @param gaussian_move     Use Gaussian moves (true) or uniform (false)
-     * @param overrelaxation_rate  Apply overrelaxation every N sweeps (0 = disabled)
-     * @param target_acceptance Target acceptance rate (default: 0.45, Denschlag et al. 2009)
-     * @param convergence_tol   Convergence tolerance for acceptance rate uniformity
-     * @param comm              MPI communicator (default: MPI_COMM_WORLD)
-     * @param use_gradient      If true, use gradient-based optimizer (Miyata et al. 2024); else Katzgraber
-     * @return OptimizedTempGridResult with temperatures, sweep schedule, diagnostics
-     */
-    OptimizedTempGridResult generate_optimized_temperature_grid_mpi(
-        double Tmin, double Tmax,
-        size_t warmup_sweeps = 500,
-        size_t sweeps_per_iter = 500,
-        size_t feedback_iters = 20,
-        bool gaussian_move = false,
-        size_t overrelaxation_rate = 0,
-        double target_acceptance = 0.45,
-        double convergence_tol = 0.05,
-        MPI_Comm comm = MPI_COMM_WORLD,
-        bool use_gradient = true);
-
-    /**
-     * Generate geometric temperature ladder (simple, no optimization)
-     * 
-     * Uses logarithmic spacing: T_i = T_min * (T_max/T_min)^(i/(R-1))
-     * This is optimal for systems with roughly constant specific heat.
-     * 
-     * @param Tmin  Minimum temperature
-     * @param Tmax  Maximum temperature
-     * @param R     Number of temperatures
-     * @return Vector of temperatures in ascending order
-     */
-    static vector<double> generate_geometric_temperature_ladder(
-        double Tmin, double Tmax, size_t R) {
-        
-        vector<double> temps(R);
-        if (R == 1) {
-            temps[0] = Tmin;
-            return temps;
-        }
-        
-        for (size_t i = 0; i < R; ++i) {
-            double frac = double(i) / double(R - 1);
-            temps[i] = Tmin * std::pow(Tmax / Tmin, frac);
-        }
-        return temps;
-    }
-
-    /**
-     * Landau-Lifshitz equations (zero-allocation flat array version for ODE integrator)
-     * dS/dt = (H_eff - B_drive) × S
-     * 
-     * Pure flat implementation without Eigen conversions for maximum performance.
-     * For SU(2): standard 3D cross product
-     * For SU(3): structure constant contraction (a × b)_i = f_{ijk} a_j b_k
-     */
-    void landau_lifshitz_flat(const double* state_flat, double* dsdt_flat, double t) const;
-    
-    /**
-     * Subtract time-dependent drive field from H array (in-place, flat version)
-     * Drive field is pre-transformed to local frame during set_pulse()
-     */
-    void drive_field_at_time_flat(double t, size_t site_index, double* H) const;
-
-    /**
-     * Subtract the two-pulse drive contribution from H in place using
-     * pre-computed envelope factors (factor1, factor2) — i.e. the per-site
-     * inner kernel of `drive_field_at_time_flat`, with the time-only
-     * `exp + cos` math already hoisted out by the caller. This is the form
-     * used inside `landau_lifshitz_flat` so the two transcendentals run
-     * once per RHS call instead of once per site.
-     */
-    void apply_drive_field_flat(size_t site_index, double factor1, double factor2,
-                                double* H) const;
-
-    /**
-     * Compute time-dependent drive field (pre-transformed to local frame during set_pulse)
-     */
+    /** Drive field (spin frame) of the installed drive at a site. */
     SpinVector drive_field_at_time(double t, size_t site_index) const;
 
     /**
-     * Set time-dependent pulse (drive field is transformed to local frame)
+     * Spin-frame polarisation of a field given per sublattice in the GLOBAL
+     * frame. The sublattice frame F_a maps spin components to global ones,
+     * S_global = F_a S (the convention of every magnetisation observable and
+     * of UnitCell::set_sublattice_frame), so the Zeeman energy
+     * -B_g · S_global = -(F_a^T B_g) · S: the field acting on the spin
+     * variables is F_a^T B_g. (set_pulse used to apply F_a, which drives the
+     * wrong components for any non-symmetric frame, e.g. the Kitaev frame.)
      */
-    void set_pulse(const vector<SpinVector>& field_in1, double t_B1,
-                  const vector<SpinVector>& field_in2, double t_B2,
-                  double pulse_amp, double pulse_width, double pulse_freq);
+    vector<double> local_polarisation(const vector<SpinVector>& field_global) const;
+
+    /** An empty drive for this lattice; add pulses with add_pulse(). */
+    DriveSchedule make_drive() const { return DriveSchedule(N_atoms, spin_dim); }
+
+    /** Append a pulse whose polarisation is given per sublattice in the global frame. */
+    void add_pulse(DriveSchedule& drive, const vector<SpinVector>& field_global, const Pulse& p) const {
+        drive.add(p, local_polarisation(field_global));
+    }
 
     /**
-     * Convert SpinConfig to flat state vector for Boost.Odeint
+     * Install the two-pulse drive used by landau_lifshitz_flat, ode_system,
+     * integrate_geometric and the GPU paths (equal amplitude, width and
+     * frequency; polarisations in the global frame).
+     */
+    void set_pulse(const vector<SpinVector>& field_in1, double t_B1,
+                   const vector<SpinVector>& field_in2, double t_B2,
+                   double pulse_amp, double pulse_width, double pulse_freq);
+
+    /** Remove the installed drive. */
+    void clear_pulse();
+
+    /**
+     * Convert SpinConfig to flat state vector
      */
     ODEState spins_to_state(const SpinConfig& spins_vec) const {
         ODEState state(lattice_size * spin_dim);
@@ -3991,707 +3506,334 @@ public:
         return spins_vec;
     }
 
-private:
     /**
-     * Helper: Execute ODE integration with selected method
-     * Centralizes integrator selection logic to reduce code duplication
-     * 
-     * @param system_func   ODE system function (dx/dt = f(x, t))
-     * @param state         Initial state vector (modified in-place)
-     * @param T_start       Integration start time
-     * @param T_end         Integration end time
-     * @param dt_step       Time step (fixed for const methods, initial for adaptive)
-     * @param observer      Observer function called at each step
-     * @param method        Integration method (see list below)
-     * @param use_adaptive  If true, use integrate_adaptive; if false, use integrate_const
-     * @param abs_tol       Absolute tolerance for adaptive methods
-     * @param rel_tol       Relative tolerance for adaptive methods
-     * 
-     * Available methods:
-     * 
-     * EXPLICIT METHODS (recommended for non-stiff problems):
-     * - "euler": Explicit Euler (1st order, simple, inaccurate)
-     * - "rk2" or "midpoint": Runge-Kutta 2nd order
-     * - "rk4": Classic Runge-Kutta 4th order (good balance, fixed step)
-     * - "rk5" or "rkck54": Cash-Karp 5(4) (adaptive, good for smooth problems)
-     * - "rk54" or "rkf54": Runge-Kutta-Fehlberg 5(4) (adaptive)
-     * - "dopri5": Dormand-Prince 5(4) (default, recommended for general use)
-     * - "rk78" or "rkf78": Runge-Kutta-Fehlberg 7(8) (high accuracy, expensive)
-     * - "bulirsch_stoer" or "bs": Bulirsch-Stoer (very high accuracy, expensive)
-     * - "adams_bashforth" or "ab": Adams-Bashforth 5-step multistep (efficient for smooth problems)
-     * - "adams_moulton" or "am": Adams-Bashforth-Moulton predictor-corrector (more accurate)
-     * 
-     * IMPLICIT METHODS (recommended for stiff problems):
-     * - "rosenbrock4" or "rb4": Rosenbrock 4th order (stiff systems, uses numerical Jacobian)
-     * - "implicit_euler" or "ie": Implicit Euler (1st order, very stable for stiff systems)
-     * 
-     * Note: Implicit methods use numerical Jacobian approximation via finite differences.
-     * They are more stable for stiff problems but computationally more expensive.
+     * The three magnetisation channels of every dynamics output, in one pass:
+     *   out[0 .. D)   M_antiferro = Σ_i s_a(i) F_a(i) S_i / N   (staggered, global frame,
+     *                                                         signs afm_sublattice_signs)
+     *   out[D .. 2D)  M_local     = Σ_i S_i / N
+     *   out[2D .. 3D) M_global    = Σ_i F_a(i) S_i / N
+     * Sublattice sums P_a = Σ_{i∈a} S_i are accumulated first (O(N D)), the
+     * frames applied once per sublattice (O(N_atoms D²)). `scratch` holds
+     * N_atoms * spin_dim doubles, so the call does not allocate. This is the
+     * ONLY definition of these channels: observers and ground-state
+     * baselines must use it (a different "antiferro" baseline produced a
+     * step artefact in the synthesised M1 of 2DCS scans).
      */
-    template<typename System, typename Observer>
-    void integrate_ode_system(System system_func, ODEState& state,
-                             double T_start, double T_end, double dt_step,
-                             Observer observer, const string& method,
-                             bool use_adaptive = false,
-                             double abs_tol = 1e-6, double rel_tol = 1e-6) {
-        namespace odeint = boost::numeric::odeint;
-        
-        if (method == "euler") {
-            // Explicit Euler method (1st order, simple but inaccurate)
-            odeint::integrate_const(
-                odeint::euler<ODEState>(),
-                system_func, state, T_start, T_end, dt_step, observer
-            );
-        } else if (method == "rk2" || method == "midpoint") {
-            // Modified midpoint method (2nd order)
-            odeint::integrate_const(
-                odeint::modified_midpoint<ODEState>(),
-                system_func, state, T_start, T_end, dt_step, observer
-            );
-        } else if (method == "rk4") {
-            // Classic fixed-step RK4 (4th order, good balance)
-            odeint::integrate_const(
-                odeint::runge_kutta4<ODEState>(),
-                system_func, state, T_start, T_end, dt_step, observer
-            );
-        } else if (method == "rk5" || method == "rkck54") {
-            // Cash-Karp 5(4) adaptive method
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::make_controlled<odeint::runge_kutta_cash_karp54<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            } else {
-                odeint::integrate_const(
-                    odeint::make_controlled<odeint::runge_kutta_cash_karp54<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            }
-        } else if (method == "rk54" || method == "rkf54") {
-            // Aliased to Cash-Karp 5(4): Boost.Odeint does not ship a
-            // separate runge_kutta_fehlberg54 stepper, and these names
-            // were previously routed to runge_kutta_fehlberg78 by
-            // mistake — i.e. configurations specifying "rkf54" were
-            // silently running a 7(8) method (~13 RHS calls per step
-            // instead of ~6). Cash-Karp 5(4) is the natural same-order
-            // replacement and matches the comment / config doc claim.
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::make_controlled<odeint::runge_kutta_cash_karp54<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            } else {
-                odeint::integrate_const(
-                    odeint::make_controlled<odeint::runge_kutta_cash_karp54<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            }
-        } else if (method == "dopri5") {
-            // Dormand-Prince 5(4) adaptive method (default, recommended)
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::make_controlled<odeint::runge_kutta_dopri5<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            } else {
-                odeint::integrate_const(
-                    odeint::make_controlled<odeint::runge_kutta_dopri5<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            }
-        } else if (method == "rk78" || method == "rkf78") {
-            // Runge-Kutta-Fehlberg 7(8) (very high accuracy)
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::make_controlled<odeint::runge_kutta_fehlberg78<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            } else {
-                odeint::integrate_const(
-                    odeint::make_controlled<odeint::runge_kutta_fehlberg78<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            }
-        } else if (method == "bulirsch_stoer" || method == "bs") {
-            // Bulirsch-Stoer method (very high accuracy, expensive)
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::bulirsch_stoer<ODEState>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            } else {
-                odeint::integrate_const(
-                    odeint::bulirsch_stoer<ODEState>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            }
-        } else if (method == "adams_bashforth" || method == "ab") {
-            // Adams-Bashforth 5-step multistep method (efficient for smooth problems)
-            odeint::adams_bashforth<5, ODEState> stepper;
-            odeint::integrate_const(stepper, system_func, state, T_start, T_end, dt_step, observer);
-        } else if (method == "adams_moulton" || method == "am") {
-            // Adams-Bashforth-Moulton predictor-corrector (higher accuracy multistep)
-            odeint::adams_bashforth_moulton<5, ODEState> stepper;
-            odeint::integrate_const(stepper, system_func, state, T_start, T_end, dt_step, observer);
-        } else if (method == "rosenbrock4" || method == "rb4") {
-            // Rosenbrock 4th order implicit method (good for stiff systems)
-            // Uses numerical Jacobian approximation via finite differences
-            using ublas_state = boost::numeric::ublas::vector<double>;
-            using ublas_matrix = boost::numeric::ublas::matrix<double>;
-            
-            const size_t N = state.size();
-            const double eps_jac = 1e-8;  // Finite difference step for Jacobian
-            
-            // Convert std::vector state to ublas::vector
-            ublas_state ublas_x(N);
-            for (size_t i = 0; i < N; ++i) {
-                ublas_x(i) = state[i];
-            }
-            
-            // Create wrapper for system function that works with ublas types
-            auto ublas_system = [&system_func, N](const ublas_state& x, ublas_state& dxdt, double t) {
-                ODEState x_vec(N), dxdt_vec(N);
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                system_func(x_vec, dxdt_vec, t);
-                for (size_t i = 0; i < N; ++i) dxdt(i) = dxdt_vec[i];
-            };
-            
-            // Create numerical Jacobian function
-            auto ublas_jacobian = [&system_func, N, eps_jac](const ublas_state& x, ublas_matrix& J, double t, ublas_state& dfdt) {
-                ODEState x_vec(N), dxdt_base(N), dxdt_pert(N);
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                
-                // Compute base derivative
-                system_func(x_vec, dxdt_base, t);
-                
-                // Compute Jacobian columns by finite differences
-                J.resize(N, N);
-                for (size_t j = 0; j < N; ++j) {
-                    double x_orig = x_vec[j];
-                    double h = eps_jac * std::max(1.0, std::abs(x_orig));
-                    x_vec[j] = x_orig + h;
-                    system_func(x_vec, dxdt_pert, t);
-                    x_vec[j] = x_orig;
-                    
-                    for (size_t i = 0; i < N; ++i) {
-                        J(i, j) = (dxdt_pert[i] - dxdt_base[i]) / h;
-                    }
-                }
-                
-                // Compute df/dt by finite differences in time
-                double h_t = eps_jac * std::max(1.0, std::abs(t));
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                system_func(x_vec, dxdt_pert, t + h_t);
-                for (size_t i = 0; i < N; ++i) {
-                    dfdt(i) = (dxdt_pert[i] - dxdt_base[i]) / h_t;
-                }
-            };
-            
-            // Create implicit system as pair of (system, jacobian)
-            auto implicit_system = std::make_pair(ublas_system, ublas_jacobian);
-            
-            // Create ublas observer wrapper
-            auto ublas_observer = [&observer, N](const ublas_state& x, double t) {
-                ODEState x_vec(N);
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                observer(x_vec, t);
-            };
-            
-            // Use rosenbrock4 with dense output for adaptive stepping
-            // Note: rosenbrock4<double> means double is the value_type (scalar type)
-            //       The state type is automatically ublas::vector<double>
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::make_dense_output<odeint::rosenbrock4<double>>(abs_tol, rel_tol),
-                    implicit_system, ublas_x, T_start, T_end, dt_step, ublas_observer);
-            } else {
-                odeint::integrate_const(
-                    odeint::make_dense_output<odeint::rosenbrock4<double>>(abs_tol, rel_tol),
-                    implicit_system, ublas_x, T_start, T_end, dt_step, ublas_observer);
-            }
-            
-            // Copy result back to std::vector state
-            for (size_t i = 0; i < N; ++i) {
-                state[i] = ublas_x(i);
-            }
-        } else if (method == "implicit_euler" || method == "ie") {
-            // Implicit Euler method (1st order, very stable for stiff systems)
-            // Uses numerical Jacobian approximation via finite differences
-            using ublas_state = boost::numeric::ublas::vector<double>;
-            using ublas_matrix = boost::numeric::ublas::matrix<double>;
-            
-            const size_t N = state.size();
-            const double eps_jac = 1e-8;
-            
-            // Convert to ublas state
-            ublas_state ublas_x(N);
-            for (size_t i = 0; i < N; ++i) {
-                ublas_x(i) = state[i];
-            }
-            
-            // Create wrapper for system function
-            auto ublas_system = [&system_func, N](const ublas_state& x, ublas_state& dxdt, double t) {
-                ODEState x_vec(N), dxdt_vec(N);
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                system_func(x_vec, dxdt_vec, t);
-                for (size_t i = 0; i < N; ++i) dxdt(i) = dxdt_vec[i];
-            };
-            
-            // Create numerical Jacobian function for implicit_euler
-            // Note: implicit_euler uses 3-argument Jacobian: (x, J, t) without dfdt
-            auto ublas_jacobian = [&system_func, N, eps_jac](const ublas_state& x, ublas_matrix& J, double t) {
-                ODEState x_vec(N), dxdt_base(N), dxdt_pert(N);
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                
-                system_func(x_vec, dxdt_base, t);
-                
-                J.resize(N, N);
-                for (size_t j = 0; j < N; ++j) {
-                    double x_orig = x_vec[j];
-                    double h = eps_jac * std::max(1.0, std::abs(x_orig));
-                    x_vec[j] = x_orig + h;
-                    system_func(x_vec, dxdt_pert, t);
-                    x_vec[j] = x_orig;
-                    
-                    for (size_t i = 0; i < N; ++i) {
-                        J(i, j) = (dxdt_pert[i] - dxdt_base[i]) / h;
-                    }
-                }
-            };
-            
-            auto implicit_system = std::make_pair(ublas_system, ublas_jacobian);
-            
-            // Create ublas observer wrapper
-            auto ublas_observer = [&observer, N](const ublas_state& x, double t) {
-                ODEState x_vec(N);
-                for (size_t i = 0; i < N; ++i) x_vec[i] = x(i);
-                observer(x_vec, t);
-            };
-            
-            // Implicit Euler integration with manual stepping
-            // Note: implicit_euler<double> uses ublas::vector<double> as state
-            odeint::implicit_euler<double> stepper;
-            double t = T_start;
-            while (t < T_end) {
-                stepper.do_step(implicit_system, ublas_x, t, dt_step);
-                t += dt_step;
-                ublas_observer(ublas_x, t);
-            }
-            
-            // Copy result back
-            for (size_t i = 0; i < N; ++i) {
-                state[i] = ublas_x(i);
-            }
-        } else {
-            // Default to dopri5 if unknown method specified
-            cout << "Warning: Unknown method '" << method << "', using dopri5" << endl;
-            cout << "Available explicit methods: euler, rk2/midpoint, rk4, rk5/rkck54, rk54/rkf54, dopri5, " << endl;
-            cout << "                            rk78/rkf78, bulirsch_stoer/bs, adams_bashforth/ab, adams_moulton/am" << endl;
-            cout << "Available implicit methods: rosenbrock4/rb4, implicit_euler/ie" << endl;
-            if (use_adaptive) {
-                odeint::integrate_adaptive(
-                    odeint::make_controlled<odeint::runge_kutta_dopri5<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            } else {
-                odeint::integrate_const(
-                    odeint::make_controlled<odeint::runge_kutta_dopri5<ODEState>>(abs_tol, rel_tol),
-                    system_func, state, T_start, T_end, dt_step, observer
-                );
-            }
+    void measure_magnetizations(const double* x, double* out, double* scratch) const;
+    array<SpinVector, 3> measure_magnetizations(const double* x) const;
+
+    /**
+     * Integrate `state` across `grid`; `observer` is called exactly once per
+     * sample, k = 0 .. grid.n - 1, with t = grid[k], and `state` ends at
+     * grid.t_end().
+     *   - geometric and fixed-step methods take m = max(1, round(grid.dt /
+     *     settings.dt)) steps of exactly grid.dt / m per sample interval;
+     *   - dopri5 / bulirsch_stoer use dense output (steps chosen by the error
+     *     controller, samples interpolated at the exact grid times);
+     *     cash_karp54 / rkf78 step exactly onto each sample time.
+     * Langevin noise (langevin_temperature > 0) needs a geometric method.
+     * Throws std::invalid_argument for an unknown method, spin_dim not in
+     * {3, 8} or inconsistent settings.
+     */
+    void integrate_on_grid(ODEState& state, const TimeGrid& grid, const DriveSchedule& drive,
+                           const DynamicsSettings& settings, const GridObserver& observer) const;
+
+    /** Magnetisation trajectory of the current spins under `drive` on `grid`. */
+    PumpProbeTrajectory drive_trajectory(const DriveSchedule& drive, const TimeGrid& grid,
+                                         const DynamicsSettings& settings) const;
+
+    /**
+     * Adapter exposing the lattice to the geometric integrators of
+     * dynamics/spin_integrators.h: effective fields B_i = -∂E/∂S_i + B_drive
+     * and the sublattice colouring. `drive` = nullptr uses the installed drive.
+     */
+    struct DynamicsModel {
+        const Lattice& lat;
+        const DriveSchedule* drive = nullptr;
+        mutable double f[DriveSchedule::kMaxPulses] = {};   // envelopes cached by set_time
+
+        const DriveSchedule& schedule() const { return drive ? *drive : lat.active_drive; }
+        size_t n_sites() const { return lat.lattice_size; }
+        double spin_length() const { return double(lat.spin_length); }
+        void set_time(double t) const { schedule().envelopes(t, f); }
+        void field_site(const double* x, double, size_t i, double* B) const {
+            // A scalar on-site matrix (A = cI, e.g. a folded isotropic self-
+            // bond) contributes 2c S_i to the gradient: parallel to S_i, no
+            // torque. It is dropped because the discrete schemes — colour
+            // splitting in particular, which freezes B_i over a sub-step —
+            // would otherwise rotate about a tilted axis.
+            double H[MAX_SPIN_DIM];
+            if (lat.onsite_scalar[i]) lat.linear_field(i, lat.flat_view(x), H);
+            else lat.get_local_field_flat(x, i, H);
+            for (size_t d = 0; d < 3; ++d) B[d] = -H[d];
+            const DriveSchedule& s = schedule();
+            if (!s.empty()) s.accumulate(i % lat.N_atoms, f, B);
+        }
+        void field_all(const double* x, double t, double* B) const {
+            set_time(t);
+            const size_t N = lat.lattice_size;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if(N >= 512)
+#endif
+            for (size_t i = 0; i < N; ++i) field_site(x, t, i, B + 3 * i);
+        }
+        size_t n_colors() const { return lat.n_colors; }
+        const size_t* color_sites(size_t c, size_t& count) const {
+            count = lat.sites_by_color_csr_off[c + 1] - lat.sites_by_color_csr_off[c];
+            return lat.sites_by_color_csr.data() + lat.sites_by_color_csr_off[c];
+        }
+        bool energy_linear_in_each_spin() const {
+            for (size_t i = 0; i < lat.lattice_size; ++i)
+                if (!lat.onsite_scalar[i]) return false;
+            return true;
+        }
+    };
+
+    /**
+     * Fixed-step integration with a norm-preserving geometric method
+     * (spherical_midpoint, depondt, color_split, color_split4) under the
+     * installed drive, stochastic when langevin_temperature > 0. Same
+     * contract as odeint::integrate_const: steps of exactly dt at t0 + k dt,
+     * the observer called at t0 and after every step, stopping at the last
+     * grid point not beyond t1.
+     */
+    template<typename Observer>
+    void integrate_geometric(ODEState& state, double t0, double t1, double dt,
+                             Observer observer, const string& method) const {
+        if (spin_dim != 3) {
+            throw std::invalid_argument("geometric spin integrators need spin_dim == 3 (got " +
+                                        std::to_string(spin_dim) + ")");
+        }
+        if (!(dt > 0.0)) throw std::invalid_argument("integrate_geometric: dt must be positive");
+        DynamicsModel model{*this};
+        classical_spin::dynamics::SpinIntegrator<DynamicsModel> integrator(
+            model, classical_spin::dynamics::parse_geometric_method(method),
+            {alpha_gilbert, langevin_temperature, damping_form});
+        const long n_steps = std::max(0L, long(std::floor((t1 - t0) / dt + 1e-9)));
+        observer(state, t0);
+        for (long k = 0; k < n_steps; ++k) {
+            integrator.step(state.data(), t0 + double(k) * dt, dt);
+            observer(state, t0 + double(k + 1) * dt);
         }
     }
 
-public:
     /**
-     * ODE system function for Boost.Odeint: dx/dt = f(x, t)
-     * Zero-allocation version working directly with flat arrays
+     * Evolve the lattice's own spins in place from t0 to t1 (fixed step dt)
+     * with a geometric integrator; `observer(spins_flat, t)` is optional.
+     */
+    template<typename Observer>
+    void evolve_spins(double t0, double t1, double dt, const string& method, Observer observer) {
+        ODEState state = spins_to_state(spins);
+        integrate_geometric(state, t0, t1, dt, observer, method);
+        // Reach t1 exactly with a final partial step (no observer call).
+        const double t_reached = t0 + std::floor((t1 - t0) / dt + 1e-9) * dt;
+        if (t1 - t_reached > 1e-12 * std::max(1.0, std::abs(t1))) {
+            integrate_geometric(state, t_reached, t1, t1 - t_reached,
+                                [](const ODEState&, double) {}, method);
+        }
+        for (size_t i = 0; i < lattice_size; ++i)
+            for (size_t d = 0; d < spin_dim; ++d) spins[i](d) = state[i * spin_dim + d];
+    }
+    void evolve_spins(double t0, double t1, double dt, const string& method) {
+        evolve_spins(t0, t1, dt, method, [](const ODEState&, double) {});
+    }
+
+    /**
+     * ODE system function (installed drive): dx/dt = f(x, t)
      */
     void ode_system(const ODEState& x, ODEState& dxdt, double t);
 
     /**
-     * Run molecular dynamics simulation using Boost.Odeint with optional GPU acceleration
-     * 
-     * @param T_start       Start time
-     * @param T_end         End time
-     * @param dt_initial    Initial step size (adaptive methods will adjust)
-     * @param out_dir       Output directory for trajectories
-     * @param save_interval Number of steps between saves
-     * @param method        Integration method: euler, rk2, rk4, rk5/rkck54, rk54/rkf54, dopri5 (default),
-     *                      rk78/rkf78, bulirsch_stoer/bs, adams_bashforth/ab, adams_moulton/am
-     * @param use_gpu       Enable GPU acceleration with Thrust (requires CUDA)
+     * Molecular dynamics of the current spins from T_start to T_end, written
+     * to out_dir/trajectory.h5 (HDF5 builds) on the uniform grid
+     * t_k = T_start + k dt_save, dt_save = save_interval * dt_initial:
+     * /trajectory/{times, magnetization_*, spins} plus the diagnostics
+     * /trajectory/energy_density and /trajectory/max_norm_error
+     * (max_i ||S_i| - spin_length|) and the attribute /metadata/dt_save.
+     * The final configuration goes to out_dir/final_spins.txt; Lattice::spins
+     * is left unchanged.
+     *
+     * Geometric and fixed-step methods step with dt_initial (save_interval
+     * steps per sample); dopri5 / bulirsch_stoer adapt their step and are
+     * sampled by dense output. alpha_gilbert and langevin_temperature are
+     * honoured (finite-temperature Langevin MD needs a geometric method).
+     *
+     * @param abs_tol, rel_tol  error-controlled methods; <= 0 selects 1e-6
+     *                          (1e-8 for bulirsch_stoer)
      */
     void molecular_dynamics(double T_start, double T_end, double dt_initial,
                            string out_dir = "", size_t save_interval = 100,
                            string method = "dopri5", bool use_gpu = false,
-                           // Ingredient XVIII: MD tolerance overrides. Negative
-                           // values fall back to get_integration_tolerances(method).
                            double abs_tol = -1.0, double rel_tol = -1.0);
 
-    /**
-     * Run molecular dynamics simulation using Boost.Odeint (CPU implementation)
-     * Requires HDF5 for output - all non-HDF5 I/O has been retired.
-     *
-     * @param renorm_interval  If > 0, renormalize spins to |S| = spin_length
-     *                         every `renorm_interval` integration steps.
-     *                         Landau-Lifshitz dynamics conserves |S| exactly,
-     *                         but explicit integrators accumulate drift over
-     *                         long runs.  Periodic projection back onto the
-     *                         |S|=spin_length sphere preserves physical
-     *                         observables (especially energy and entropy)
-     *                         without forcing a smaller dt.  Set to 0 to
-     *                         disable; recommended value: 100–1000.
-     *                         Only applied for SU(2) (spin_dim == 3).
-     */
-    void molecular_dynamics_cpu(double T_start, double T_end, double dt_initial,
-                           string out_dir = "", size_t save_interval = 100,
-                           string method = "dopri5",
-                           size_t renorm_interval = 0,
-                           double abs_tol = -1.0, double rel_tol = -1.0);
+    // ------------------------------------------------------------
+    // Dynamical structure factor S^{ab}(q, ω) (dynamics/structure_factor.h)
+    // ------------------------------------------------------------
 
-#if defined(CUDA_ENABLED) && defined(__CUDACC__)
+    /** Settings of dynamical_structure_factor(). */
+    struct DSSFSettings {
+        vector<Eigen::Vector3d> q_points;   ///< wave vectors (Cartesian, 1 / length of site_positions)
+        double temperature = 0.0;           ///< sampling temperature (k_B = 1); 0: the current state only
+        size_t n_samples = 1;               ///< independent thermal samples
+        double t_equilibrate = 50.0;        ///< Langevin time before the first sample
+        double t_decorrelate = 10.0;        ///< Langevin time between samples
+        double alpha_sampling = 0.1;        ///< damping of the sampling thermostat
+        double t_max = 100.0;               ///< length of each energy-conserving trajectory
+        double dt = 0.05;                   ///< integration step
+        size_t save_every = 1;              ///< sample spacing = save_every * dt
+        string method = "spherical_midpoint";  ///< integrator of the measured trajectories
+        bool hann_window = true;            ///< Hann window (else none)
+    };
+
+    /** S^{ab}(q, ω) on the frequencies omega (increasing), global frame. */
+    struct DSSFResult {
+        vector<Eigen::Vector3d> q;
+        vector<double> omega;
+        size_t n_samples = 0;
+        double temperature = 0.0, dt_sample = 0.0, t_max = 0.0;
+        vector<std::complex<double>> S;         ///< [q][omega][a][b], sample mean
+        vector<double> S_err;                   ///< standard error of Re S, same layout
+        vector<std::complex<double>> S_static;  ///< [q][a][b], equal-time <A^a_q A^b_q*>
+        std::complex<double> at(size_t iq, size_t iw, int a, int b) const {
+            return S[((iq * omega.size() + iw) * 3 + a) * 3 + b];
+        }
+    };
+
     /**
-     * Run molecular dynamics simulation with GPU acceleration (CUDA/Thrust)
-     * Uses true GPU integration - all computation stays on device
-     * Only transfers data to host for HDF5 I/O at save intervals
+     * Classical dynamical structure factor by thermal sampling and
+     * energy-conserving dynamics: the current spins are equilibrated with
+     * stochastic LLG at `temperature` (spherical_midpoint, alpha_sampling),
+     * then for each sample a deterministic trajectory (alpha = T = 0, the
+     * chosen method) of length t_max is recorded as A_q(t) =
+     * N^{-1/2} Σ_i e^{-i q·r_i} F_a S_i(t) and transformed (estimator and sum
+     * rule in dynamics/structure_factor.h). Lattice::spins ends in the last
+     * sampled state; damping settings are restored. spin_dim must be 3.
      */
-    void molecular_dynamics_gpu(double T_start, double T_end, double dt_initial,
-                           string out_dir = "", size_t save_interval = 100,
-                           string method = "dopri5") {
-#ifndef HDF5_ENABLED
-        std::cerr << "Error: HDF5 support is required for molecular dynamics output." << endl;
-        std::cerr << "Please rebuild with -DHDF5_ENABLED flag and HDF5 libraries." << endl;
-        return;
-#endif
-        
-        if (!out_dir.empty()) {
-            std::filesystem::create_directories(out_dir);
-        }
-        
-        cout << "Running molecular dynamics with GPU acceleration: t=" << T_start << " → " << T_end << endl;
-        cout << "Integration method: " << method << " (GPU-native)" << endl;
-        cout << "Step size: " << dt_initial << endl;
-        
-        // Ensure GPU data is initialized
-        ensure_gpu_data_initialized();
-        
-        // Create GPU ODE system
-        gpu::GPUODESystem gpu_system(gpu_data_cache_);
-        
-        // Transfer initial state to GPU
-        ODEState h_state = spins_to_state(spins);
-        gpu::GPUState d_state(h_state.begin(), h_state.end());
-        
-        // Create HDF5 writer
-        std::unique_ptr<HDF5MDWriter> hdf5_writer;
-        if (!out_dir.empty()) {
-            string hdf5_file = out_dir + "/trajectory.h5";
-            cout << "Writing trajectory to HDF5 file: " << hdf5_file << endl;
-            hdf5_writer = std::make_unique<HDF5MDWriter>(
-                hdf5_file, lattice_size, spin_dim, N_atoms, 
-                dim1, dim2, dim3, method + "_gpu_native", 
-                dt_initial, T_start, T_end, save_interval, spin_length, 
-                &site_positions, 10000);
-        }
-        
-        // Integrate on GPU - all computation on device, only transfer for I/O
-        std::vector<std::pair<double, std::vector<double>>> trajectory;
-        gpu::integrate_gpu(gpu_system, d_state, T_start, T_end, dt_initial, 
-                          save_interval, trajectory);
-        
-        // Write trajectory to HDF5 (post-processing on CPU)
-        size_t save_count = 0;
-        for (const auto& [t, state_vec] : trajectory) {
-            double M_local_arr[8] = {0};
-            double M_antiferro_arr[8] = {0};
-            double M_global_arr[8] = {0};
-            
-            compute_magnetizations_from_flat(state_vec.data(), 
-                lattice_size, spin_dim, M_local_arr, M_antiferro_arr);
-            compute_magnetization_global_from_flat(state_vec.data(), M_global_arr);
-            compute_magnetization_staggered_from_flat(state_vec.data(), M_antiferro_arr);
-            
-            SpinVector M_local = Eigen::Map<Eigen::VectorXd>(M_local_arr, spin_dim) / double(lattice_size);
-            SpinVector M_antiferro = Eigen::Map<Eigen::VectorXd>(M_antiferro_arr, spin_dim);
-            SpinVector M_global = Eigen::Map<Eigen::VectorXd>(M_global_arr, spin_dim);
-            
-            if (hdf5_writer) {
-                hdf5_writer->write_flat_step(t, M_antiferro, M_local, M_global, state_vec.data());
-                save_count++;
-            }
-            
-            // Progress output
-            if (save_count % 10 == 0) {
-                double E = total_energy_flat(state_vec.data()) / lattice_size;
-                cout << "t=" << t << ", E/N=" << E << ", |M|=" << M_local.norm() << endl;
-            }
-        }
-        
-        // Close HDF5 file
-        if (hdf5_writer) {
-            hdf5_writer->close();
-            cout << "HDF5 trajectory saved with " << save_count << " snapshots" << endl;
-        }
-        
-        cout << "GPU molecular dynamics complete! (" << trajectory.size() << " saved states)" << endl;
-    }
-#endif // CUDA_ENABLED
+    DSSFResult dynamical_structure_factor(const DSSFSettings& settings);
+
+    /** Reciprocal vectors b_i (a_i · b_j = 2π δ_ij) of the unit cell. */
+    array<Eigen::Vector3d, 3> reciprocal_vectors() const;
+
+    /** Write a DSSFResult to /dssf in an HDF5 file (overwrites the file). */
+    static void write_dssf(const DSSFResult& result, const string& file);
+
+private:
+    /// Flat magnetisation series (grid.n x 3 x spin_dim) of a trajectory from x0.
+    vector<double> record_magnetizations(ODEState x0, const TimeGrid& grid, const DriveSchedule& drive,
+                                         const DynamicsSettings& settings,
+                                         const std::function<void()>& on_sample = nullptr) const;
+    /// Flat series -> PumpProbeTrajectory on `grid`.
+    PumpProbeTrajectory to_trajectory(const vector<double>& flat, const TimeGrid& grid) const;
+    /// Magnetisation trajectory from raw (t, flat state) snapshots (GPU paths).
+    PumpProbeTrajectory trajectory_from_states(
+        const std::vector<std::pair<double, std::vector<double>>>& raw) const;
+
+public:
 
     // ============================================================
     // OBSERVABLES
     // ============================================================
 
     /**
-     * Compute global magnetization: M = Σ S_i / N (transformed to global frame)
+     * Global-frame magnetization per site, M = (1/N) Σ_i F_{s(i)} S_i: the
+     * sublattice sums first (O(N d)), then one frame rotation per sublattice.
      */
     SpinVector magnetization_global() const {
+        vector<SpinVector> sum(N_atoms, SpinVector::Zero(spin_dim));
+        for (size_t i = 0; i < lattice_size; ++i) sum[i % N_atoms] += spins[i];
         SpinVector M = SpinVector::Zero(spin_dim);
-        
-        for (size_t i = 0; i < dim1; ++i) {
-            for (size_t j = 0; j < dim2; ++j) {
-                for (size_t k = 0; k < dim3; ++k) {
-                    for (size_t l = 0; l < N_atoms; ++l) {
-                        size_t current_site_index = flatten_index(i, j, k, l);
-                        
-                        // Transform spin to global frame: spin_global = R * spin_local
-                        // where R = sublattice_frames[l] has columns [x_local | y_local | z_local]
-                        SpinVector spin_global = SpinVector::Zero(spin_dim);
-                        for (size_t mu = 0; mu < spin_dim; ++mu) {
-                            for (size_t nu = 0; nu < spin_dim; ++nu) {
-                                spin_global(mu) += sublattice_frames[l](mu, nu) * spins[current_site_index](nu);
-                            }
-                        }
-                        M += spin_global;
-                    }
-                }
-            }
-        }
-        
+        for (size_t a = 0; a < N_atoms; ++a) M += sublattice_frames[a] * sum[a];
         return M / double(lattice_size);
     }
 
     /**
-     * Helper function: Compute magnetization_global from flat state array
-     * @param x Flat state array [lattice_size * spin_dim]
-     * @param M_global_arr Output array to write results [spin_dim]
+     * Structure factor of the current configuration, per site and in the
+     * global frame (S_global = F_s S_local):
+     *
+     *     S^{αβ}(q) = (1/N) Σ_ij S_i^α S_j^β e^{-i q·(r_i - r_j)}
+     *               = (1/N) A^α(q) A^β(q)^*,   A(q) = Σ_i S_i e^{-i q·r_i},
+     *
+     * a Hermitian spin_dim x spin_dim matrix (direct sum over sites, any q).
+     * For thermal averages use the correlation accumulator, which is
+     * normalised per unit cell (N_atoms times larger).
      */
-    void compute_magnetization_global_from_flat(const double* x, double* M_global_arr) const {
-        // Initialize output array
-        for (size_t d = 0; d < spin_dim; ++d) {
-            M_global_arr[d] = 0.0;
-        }
-        
-        // Accumulate global magnetization
+    Eigen::MatrixXcd structure_factor_matrix(const Eigen::Vector3d& q) const {
+        Eigen::VectorXcd A = Eigen::VectorXcd::Zero(spin_dim);
         for (size_t i = 0; i < lattice_size; ++i) {
-            size_t atom = i % N_atoms;
-            size_t idx = i * spin_dim;
-            
-            // Transform to global frame: spin_global = R * spin_local
-            // where R = sublattice_frames[atom] has columns [x_local | y_local | z_local]
-            for (size_t mu = 0; mu < spin_dim; ++mu) {
-                for (size_t nu = 0; nu < spin_dim; ++nu) {
-                    M_global_arr[mu] += sublattice_frames[atom](mu, nu) * x[idx + nu];
-                }
-            }
+            const double phase = q.dot(site_positions[i]);
+            const std::complex<double> e(std::cos(phase), -std::sin(phase));
+            A += (sublattice_frames[i % N_atoms] * spins[i]).cast<std::complex<double>>() * e;
         }
-        
-        // Normalize by lattice size
-        for (size_t d = 0; d < spin_dim; ++d) {
-            M_global_arr[d] /= double(lattice_size);
-        }
+        return A * A.adjoint() / double(lattice_size);
     }
 
-    /**
-     * Compute staggered (antiferromagnetic) magnetization in global frame.
-     * Uses sublattice_frames for local-to-global transformation and
-     * afm_sublattice_signs for the staggered pattern (e.g., G-mode for orthoferrites).
-     */
-    void compute_magnetization_staggered_from_flat(const double* x, double* M_stag_arr) const {
-        for (size_t d = 0; d < spin_dim; ++d) {
-            M_stag_arr[d] = 0.0;
-        }
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            size_t atom = i % N_atoms;
-            size_t idx = i * spin_dim;
-            double sign = afm_sublattice_signs[atom];
-            
-            for (size_t mu = 0; mu < spin_dim; ++mu) {
-                for (size_t nu = 0; nu < spin_dim; ++nu) {
-                    M_stag_arr[mu] += sign * sublattice_frames[atom](mu, nu) * x[idx + nu];
-                }
-            }
-        }
-        
-        for (size_t d = 0; d < spin_dim; ++d) {
-            M_stag_arr[d] /= double(lattice_size);
-        }
-    }
-
-    /**
-     * Compute structure factor S(q)
-     */
+    /** Tr S(q) = (1/N) |Σ_i S_i e^{-i q·r_i}|^2 (global frame, all components). */
     double structure_factor(const Eigen::Vector3d& q) const {
-        std::complex<double> S_q(0, 0);
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            double phase = q.dot(site_positions[i]);
-            std::complex<double> exp_iqr(std::cos(phase), std::sin(phase));
-            
-            // Project spin onto first component (generalize for vectorial S(q))
-            S_q += spins[i](0) * exp_iqr;
-        }
-        
-        return std::norm(S_q) / double(lattice_size);
+        return structure_factor_matrix(q).trace().real();
+    }
+
+    /** Real (symmetric, neutron) part of structure_factor_matrix(q); spin_dim == 3. */
+    Eigen::Matrix3d structure_factor_tensor(const Eigen::Vector3d& q) const {
+        if (spin_dim != 3) throw std::invalid_argument("structure_factor_tensor: needs spin_dim == 3");
+        return structure_factor_matrix(q).real();
     }
 
     // ============================================================
-    // REAL-SPACE CORRELATION ACCUMULATOR
+    // CORRELATION ACCUMULATOR (correlation_accumulator.h)
     // ============================================================
-    
+
     /**
-     * Create a RealSpaceCorrelationAccumulator initialized for this lattice
-     * 
-     * @param n_bond_types  Number of distinct bond types (default: N*(N+1)/2 for N sublattices)
-     * @return Initialized accumulator ready to accumulate samples
+     * Geometry of this lattice for RealSpaceCorrelationAccumulator: cell grid,
+     * sublattice positions and frames, and the bond classes of the unit cell's
+     * bilinear couplings in neighbour shell `dimer_shell` (1 = shortest coupled
+     * bonds, 0 = all coupled bonds; no bond classes = no dimer channel).
      */
-    RealSpaceCorrelationAccumulator create_correlation_accumulator(size_t n_bond_types = 0) const {
+    RealSpaceCorrelationAccumulator::Geometry correlation_geometry(size_t dimer_shell = 1) const {
+        RealSpaceCorrelationAccumulator::Geometry g;
+        g.dim1 = dim1;
+        g.dim2 = dim2;
+        g.dim3 = dim3;
+        g.n_sublattices = N_atoms;
+        g.spin_dim = spin_dim;
+        g.lattice_vectors = {unit_cell.lattice_vectors[0], unit_cell.lattice_vectors[1],
+                             unit_cell.lattice_vectors[2]};
+        g.positions.assign(unit_cell.lattice_pos.begin(), unit_cell.lattice_pos.begin() + N_atoms);
+        g.frames.assign(sublattice_frames.begin(), sublattice_frames.end());
+        g.bond_classes = RealSpaceCorrelationAccumulator::bond_classes_from_unit_cell(unit_cell, dimer_shell);
+        return g;
+    }
+
+    /**
+     * Accumulator for this lattice (correlation_geometry(1), default options).
+     * `n_bond_types` is ignored: bond classes are the geometrically distinct
+     * nearest-shell bonds of the unit cell.
+     */
+    RealSpaceCorrelationAccumulator create_correlation_accumulator(size_t /*n_bond_types*/ = 0) const {
         RealSpaceCorrelationAccumulator acc;
-        
-        if (n_bond_types == 0) {
-            // Default: number of undirected sublattice pairs = N*(N+1)/2
-            // This covers all possible bond types (0,0), (0,1), (1,1), etc.
-            n_bond_types = N_atoms * (N_atoms + 1) / 2;
-        }
-        
-        // Get lattice vectors from unit cell
-        array<Eigen::Vector3d, 3> lattice_vectors = {
-            unit_cell.lattice_vectors[0],
-            unit_cell.lattice_vectors[1],
-            unit_cell.lattice_vectors[2]
-        };
-        
-        // Get sublattice positions
-        vector<Eigen::Vector3d> sublattice_positions(N_atoms);
-        for (size_t atom = 0; atom < N_atoms; ++atom) {
-            sublattice_positions[atom] = unit_cell.lattice_pos[atom];
-        }
-        
-        acc.initialize(dim1, dim2, dim3, N_atoms, n_bond_types, spin_dim,
-                      lattice_vectors, sublattice_positions);
-        
+        acc.initialize(correlation_geometry(1));
         return acc;
     }
-    
-    /**
-     * Accumulate current spin configuration into the correlation accumulator
-     * Call this every probe_rate MC sweeps during measurement phase
-     * 
-     * @param acc  Reference to the accumulator to update
-     */
-    void accumulate_correlations(RealSpaceCorrelationAccumulator& acc) const {
-        // Define site-to-sublattice mapping
-        auto site_to_sublattice = [this](size_t site) -> size_t {
-            return site % N_atoms;
-        };
-        
-        // Define site-to-cell mapping
-        auto site_to_cell = [this](size_t site) -> array<size_t, 3> {
-            size_t cell_idx = site / N_atoms;
-            size_t n3 = cell_idx % dim3;
-            size_t n2 = (cell_idx / dim3) % dim2;
-            size_t n1 = cell_idx / (dim2 * dim3);
-            return {n1, n2, n3};
-        };
-        
-        acc.accumulate_spin_correlations(spins, site_to_sublattice, site_to_cell);
+
+    RealSpaceCorrelationAccumulator create_correlation_accumulator(
+        const RealSpaceCorrelationAccumulator::Options& options, size_t dimer_shell) const {
+        RealSpaceCorrelationAccumulator acc;
+        acc.initialize(correlation_geometry(dimer_shell), options);
+        return acc;
     }
-    
+
+    /** One sample of the spin channel (call every probe_rate sweeps while measuring). */
+    void accumulate_correlations(RealSpaceCorrelationAccumulator& acc) const {
+        acc.accumulate_spin_correlations(spins);
+    }
+
     /**
-     * Accumulate current dimer correlations into the accumulator
-     * 
-     * This extracts bond information from the bilinear_partners structure
-     * and classifies bonds by type based on sublattice pair.
-     * 
-     * Bond type = sorted sublattice pair (sub_i, sub_j) mapped to linear index.
-     * For N sublattices, there are N*(N+1)/2 undirected bond types:
-     *   (0,0), (0,1), (1,1), (0,2), (1,2), (2,2), ...
-     * 
-     * @param acc  Reference to the accumulator to update
+     * One sample of the dimer channel: D^α_c(R) = S^α_i S^α_j over the bond
+     * classes stored in `acc` (RealSpaceCorrelationAccumulator::
+     * bond_classes_from_unit_cell is the only bond -> class map). A no-op when
+     * `acc` has no bond classes.
      */
     void accumulate_dimer_correlations(RealSpaceCorrelationAccumulator& acc) const {
-        // Build bond list from bilinear_partners (only forward bonds to avoid double counting)
-        vector<array<size_t, 2>> bonds;
-        vector<size_t> bond_types;
-        vector<array<size_t, 3>> bond_cells;
-        
-        // Helper: compute bond type from sorted sublattice pair
-        // Maps (min(sub_i, sub_j), max(sub_i, sub_j)) to linear index
-        // Using triangular number indexing: type = max*(max+1)/2 + min
-        auto sublattice_pair_to_bond_type = [](size_t sub_i, size_t sub_j) -> size_t {
-            size_t s_min = std::min(sub_i, sub_j);
-            size_t s_max = std::max(sub_i, sub_j);
-            return s_max * (s_max + 1) / 2 + s_min;
-        };
-        
-        for (size_t site_i = 0; site_i < lattice_size; ++site_i) {
-            size_t sub_i = site_i % N_atoms;
-            size_t cell_i = site_i / N_atoms;
-            size_t n1 = cell_i / (dim2 * dim3);
-            size_t n2 = (cell_i / dim3) % dim2;
-            size_t n3 = cell_i % dim3;
-            
-            for (size_t nb = 0; nb < bilinear_partners[site_i].size(); ++nb) {
-                size_t site_j = bilinear_partners[site_i][nb];
-                
-                // Only count forward bonds (site_i < site_j) to avoid double counting
-                if (site_j > site_i) {
-                    size_t sub_j = site_j % N_atoms;
-                    
-                    // Classify bond type by sorted sublattice pair
-                    size_t bond_type = sublattice_pair_to_bond_type(sub_i, sub_j);
-                    
-                    // Clamp to n_bond_types in case accumulator was initialized with fewer
-                    if (bond_type >= acc.n_bond_types) {
-                        bond_type = bond_type % acc.n_bond_types;
-                    }
-                    
-                    bonds.push_back({site_i, site_j});
-                    bond_types.push_back(bond_type);
-                    bond_cells.push_back({n1, n2, n3});
-                }
-            }
-        }
-        
-        acc.accumulate_dimer_correlations(spins, bonds, bond_types, bond_cells);
-    }
-    
-    /**
-     * Compute full S(q) tensor from current spin configuration
-     * Returns S^{αβ}(q) = (1/N) Σ_{ij} S_i^α S_j^β exp(-i q·(r_i - r_j))
-     * 
-     * @param q  Wavevector in Cartesian coordinates
-     * @return 3x3 structure factor tensor (or spin_dim x spin_dim)
-     */
-    Eigen::Matrix3d structure_factor_tensor(const Eigen::Vector3d& q) const {
-        Eigen::Matrix3d Sq = Eigen::Matrix3d::Zero();
-        
-        // Compute Fourier components
-        Eigen::Vector3cd S_q = Eigen::Vector3cd::Zero();
-        for (size_t i = 0; i < lattice_size; ++i) {
-            double phase = q.dot(site_positions[i]);
-            std::complex<double> exp_iqr(std::cos(phase), std::sin(phase));
-            S_q += spins[i].head<3>().cast<std::complex<double>>() * exp_iqr;
-        }
-        
-        // S^{αβ}(q) = (1/N) S_q^α S_{-q}^β = (1/N) S_q^α conj(S_q^β)
-        for (int a = 0; a < 3; ++a) {
-            for (int b = 0; b < 3; ++b) {
-                Sq(a, b) = std::real(S_q(a) * std::conj(S_q(b))) / double(lattice_size);
-            }
-        }
-        
-        return Sq;
+        if (!acc.bond_classes().empty()) acc.accumulate_dimer_correlations(spins);
     }
 
     // ============================================================
@@ -4699,60 +3841,53 @@ public:
     // ============================================================
 
     /**
-     * Save spin configuration to file
+     * Save the spin configuration: lattice_size lines of spin_dim values at
+     * full precision (reloads bitwise). Throws std::runtime_error if the file
+     * cannot be written.
      */
     void save_spin_config(const string& filename) const {
-        ofstream file(filename);
-        if (!file) {
-            std::cerr << "Error: Cannot open file " << filename << endl;
-            return;
-        }
-        
-        file << std::scientific << std::setprecision(16);
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            for (int j = 0; j < spins[i].size(); ++j) {
-                file << spins[i](j);
-                if (j < spins[i].size() - 1) file << " ";
-            }
-            file << "\n";
-        }
-        
-        file.close();
+        classical_spin::io::write_table(filename, lattice_size, spin_dim,
+                                        [&](size_t i, size_t j) { return spins[i](j); });
     }
 
     /**
-     * Load spin configuration from file
+     * Load a spin configuration written by save_spin_config: exactly
+     * lattice_size lines of spin_dim finite numbers ('#' comments allowed).
+     * Every spin is rescaled to spin_length (SU(3) spins on CP^2: projected
+     * onto the closest pure state unless already pure to round-off). Throws std::runtime_error naming
+     * the file and line on a missing file, a short file, a wrong number of
+     * columns, a non-finite value, extra rows or a zero vector; the current
+     * spins are left unchanged on error.
      */
     void load_spin_config(const string& filename) {
-        ifstream file(filename);
-        if (!file) {
-            std::cerr << "Error: Cannot open file " << filename << endl;
-            return;
-        }
-        
-        size_t idx = 0;
-        string line;
-        
-        while (std::getline(file, line) && idx < lattice_size) {
-            std::istringstream iss(line);
-            for (int j = 0; j < spin_dim; ++j) {
-                double val;
-                if (!(iss >> val)) {
-                    std::cerr << "Error: Incomplete spin data at line " << idx << endl;
-                    file.close();
-                    return;
-                }
-                spins[idx](j) = val;
+        const classical_spin::io::Table t = classical_spin::io::read_table(filename, lattice_size, spin_dim);
+        SpinConfig loaded(lattice_size);
+        double max_dev = 0.0;
+        for (size_t i = 0; i < lattice_size; ++i) {
+            const SpinVector s = Eigen::Map<const Eigen::VectorXd>(t.row(i), Eigen::Index(spin_dim));
+            const double n = s.norm();
+            if (!(n > 0.0))
+                throw std::runtime_error(filename + ":" + std::to_string(t.lines[i]) + ": zero spin vector");
+            if (su3_cp2) {
+                // Qutrit pure states: kept bitwise when |n|^2 = 4/3 and the cubic
+                // Casimir is 8/9 (together they force rho's spectrum to {1, 0, 0}),
+                // otherwise replaced by the closest pure state.
+                loaded[i] = s;
+                if (std::abs(classical_spin::su3::casimir2(s.data()) - 4.0 / 3.0) > 1e-12 ||
+                    std::abs(classical_spin::su3::casimir3(s.data()) - 8.0 / 9.0) > 1e-12)
+                    classical_spin::su3::project_to_cp2(loaded[i].data());
+                continue;
             }
-            ++idx;
+            max_dev = std::max(max_dev, std::abs(n - spin_length) / spin_length);
+            // A spin already of length spin_length to round-off is kept bitwise.
+            loaded[i] = (std::abs(n - spin_length) <= 4.0 * std::numeric_limits<double>::epsilon() * spin_length)
+                            ? s : SpinVector(s * (spin_length / n));
         }
-        
-        file.close();
-        
-        if (idx != lattice_size) {
-            std::cerr << "Warning: File contained " << idx << " spins, expected " << lattice_size << endl;
-        }
+        spins = std::move(loaded);
+        if (su3_cp2) return;
+        if (max_dev > 1e-3)
+            std::cerr << "Warning: " << filename << ": spins rescaled to spin_length = " << spin_length
+                      << " (largest relative change " << max_dev << ")" << std::endl;
     }
 
     /**
@@ -4773,7 +3908,7 @@ public:
         
         for (size_t d = 0; d < 3; ++d) {
             file << d << " ";
-            for (size_t i = 0; i < rotation_axis[d].size(); ++i) {
+            for (Eigen::Index i = 0; i < rotation_axis[d].size(); ++i) {
                 file << rotation_axis[d](i) << " ";
             }
             file << twist_angles[d] << "\n";
@@ -4785,8 +3920,8 @@ public:
         for (size_t d = 0; d < 3; ++d) {
             file << "# Dimension " << d << " twist matrix:\n";
             file << d << "\n";
-            for (size_t row = 0; row < twist_matrices[d].rows(); ++row) {
-                for (size_t col = 0; col < twist_matrices[d].cols(); ++col) {
+            for (Eigen::Index row = 0; row < twist_matrices[d].rows(); ++row) {
+                for (Eigen::Index col = 0; col < twist_matrices[d].cols(); ++col) {
                     file << twist_matrices[d](row, col);
                     if (col < twist_matrices[d].cols() - 1) file << " ";
                 }
@@ -4846,6 +3981,7 @@ public:
      */
     void init_ferromagnetic(const SpinVector& direction) {
         SpinVector spin_aligned = direction.normalized() * spin_length;
+        if (su3_cp2) classical_spin::su3::project_to_cp2(spin_aligned.data());   // closest pure state
         for (size_t i = 0; i < lattice_size; ++i) {
             spins[i] = spin_aligned;
         }
@@ -4855,6 +3991,8 @@ public:
      * Initialize with Néel (antiferromagnetic) configuration
      */
     void init_neel(const SpinVector& direction) {
+        if (su3_cp2)
+            throw std::invalid_argument("init_neel: -n is not a qutrit pure state; no Neel state on CP^2");
         SpinVector spin_up = direction.normalized() * spin_length;
         SpinVector spin_down = -spin_up;
         
@@ -4871,9 +4009,7 @@ public:
      * Initialize with random spins
      */
     void init_random() {
-        for (size_t i = 0; i < lattice_size; ++i) {
-            spins[i] = gen_random_spin(spin_length);
-        }
+        for (size_t i = 0; i < lattice_size; ++i) random_state_into(spins[i].data());
     }
 
     /**
@@ -4907,21 +4043,6 @@ public:
         return M / double(lattice_size);
     }
 
-    /**
-     * Compute antiferromagnetic magnetization with alternating signs
-     */
-    SpinVector magnetization_local_antiferro() const {
-        SpinVector M = SpinVector::Zero(spin_dim);
-        for (size_t i = 0; i < lattice_size; ++i) {
-            M += spins[i] * std::pow(-1.0, static_cast<double>(i));
-        }
-        return M / double(lattice_size);
-    }
-
-    // ============================================================
-    // TIME-DEPENDENT FIELD MOLECULAR DYNAMICS
-    // ============================================================
-
 private:
     /**
      * Helper: Perform MC sweeps with optional overrelaxation
@@ -4950,44 +4071,11 @@ private:
                                          size_t overrelaxation_rate = 0);
 
     /**
-     * Helper: Get integration tolerances based on method
-     */
-    static std::pair<double, double> get_integration_tolerances(const string& method) {
-        if (method == "bulirsch_stoer") {
-            return {1e-8, 1e-8};  // abs_tol, rel_tol
-        }
-        return {1e-6, 1e-6};
-    }
-
-    /**
      * Helper: Safely create directories if path is non-empty
      */
     static void ensure_directory_exists(const string& dir_path) {
         if (!dir_path.empty()) {
             std::filesystem::create_directories(dir_path);
-        }
-    }
-
-    /**
-     * Helper: Compute local and antiferromagnetic magnetization from flat state
-     * @param x Flat state array
-     * @param lattice_size Number of sites
-     * @param spin_dim Spin dimension
-     * @param M_local_arr Output array for local magnetization
-     * @param M_antiferro_arr Output array for antiferromagnetic magnetization
-     */
-    static void compute_magnetizations_from_flat(const double* x, size_t lattice_size, 
-                                                 size_t spin_dim, double* M_local_arr, 
-                                                 double* M_antiferro_arr) {
-        std::fill(M_local_arr, M_local_arr + spin_dim, 0.0);
-        std::fill(M_antiferro_arr, M_antiferro_arr + spin_dim, 0.0);
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            double sign = (i % 2 == 0) ? 1.0 : -1.0;
-            for (size_t d = 0; d < spin_dim; ++d) {
-                M_local_arr[d] += x[i * spin_dim + d];
-                M_antiferro_arr[d] += x[i * spin_dim + d] * sign;
-            }
         }
     }
 
@@ -5001,31 +4089,31 @@ private:
 
 public:
     /**
-     * Molecular dynamics with single pulse field
-     * Returns magnetization trajectory without I/O
-     * @param use_gpu Enable GPU acceleration
+     * Magnetisation trajectory under a single Gaussian pulse centred at t_B
+     * (field_in: one global-frame direction per sublattice), sampled at the
+     * exact grid t_k = T_start + k step_size. Lattice::spins is the initial
+     * state and is left unchanged.
+     *
+     * @param method  any name accepted by parse_ode_method (dynamics/ode_method.h)
+     * @param pulse_window_chunking  ignored (kept for source compatibility):
+     *        the trajectory is integrated in one pass on the global grid,
+     *        which removed the seam bug of the old segment-by-segment scheme.
      */
-    vector<pair<double, array<SpinVector, 3>>> single_pulse_drive(
-               const vector<SpinVector>& field_in, double t_B, 
+    PumpProbeTrajectory single_pulse_drive(
+               const vector<SpinVector>& field_in, double t_B,
                double pulse_amp, double pulse_width, double pulse_freq,
                double T_start, double T_end, double step_size,
                string method = "dopri5", bool use_gpu = false,
                bool pulse_window_chunking = true,
-               // Ingredient XVIII: defaults moved from hard-coded
-               // 1e-10 to 1e-8 (≈2.5× fewer dopri5 steps per call).
                double abs_tol = classical_spin_pulse_chunking::kDefaultPumpProbeAbsTol,
                double rel_tol = classical_spin_pulse_chunking::kDefaultPumpProbeRelTol);
 
     /**
-     * Molecular dynamics with two-pulse field
-     * Returns magnetization trajectory without I/O
-     * @param use_gpu Enable GPU acceleration
-     * @param pulse_window_chunking If true, split the integration into
-     *        pre-pulse / pulse-active / inter-pulse / post-pulse segments
-     *        and let the controlled stepper grow its dt in the free
-     *        regions (W3 in optimization_notes.tex Ingredient XV).
+     * As single_pulse_drive, with two pulses of equal amplitude, width and
+     * frequency centred at t_B_1 and t_B_2. Pulses with different parameters
+     * are built with make_pulse() and run through drive_trajectory().
      */
-    vector<pair<double, array<SpinVector, 3>>> double_pulse_drive(
+    PumpProbeTrajectory double_pulse_drive(
                    const vector<SpinVector>& field_in_1, double t_B_1,
                    const vector<SpinVector>& field_in_2, double t_B_2,
                    double pulse_amp, double pulse_width, double pulse_freq,
@@ -5036,83 +4124,45 @@ public:
                    double rel_tol = classical_spin_pulse_chunking::kDefaultPumpProbeRelTol);
 
     // ============================================================
-    // 2DCS / pump-probe optimisation helpers
-    // (see docs/optimization_notes.tex Ingredient XV).
+    // 2DCS / pump-probe delay scans
     // ============================================================
 
     /**
-     * Trajectory type used by pump_probe spectroscopy and synthesis
-     * helpers — one (time, [M_antiferro, M_local, M_global]) sample.
+     * Drive-free stationarity of the current configuration:
+     * max_i |S_i × H_i| / max_i (|S_i| |H_i|), the sine of the largest torque
+     * angle (0 for an exact equilibrium, scale-free in J and S). The W1 delay
+     * scan reuses the reference trajectory only below `stationarity_tol`.
      */
-    using PumpProbeTrajectory = vector<pair<double, array<SpinVector, 3>>>;
+    double stationarity_residual() const;
 
     /**
-     * W1 guard: peak ‖dS/dt‖_∞ over the lattice with the time-dependent
-     * drive disabled. Used to decide whether the current configuration
-     * is close enough to a stationary point that synthesising
-     * M1(τ) = T_τ M0 is safe (i.e. that the unperturbed evolution
-     * between t = T_start and t = τ is identically zero).
-     *
-     * O(lattice_size); allocates a single ODEState/dsdt pair.
+     * Largest component of dS/dt in the current configuration with the drive
+     * switched off (absolute units of |H||S|).
      */
     double max_dSdt_norm_no_drive() const;
 
     /**
-     * W1: synthesise the single-probe trajectory M1(τ) at delay τ from
-     * the reference single-pulse trajectory M0 by time-translation.
+     * Complete pump-probe non-linear spectroscopy scan on the current
+     * configuration (taken as the ground state):
+     *   M0(t)      pump at t = 0,
+     *   M1(t, τ)   probe at t = τ,
+     *   M01(t, τ)  pump at 0 + probe at τ,
+     * every trajectory on the same grid t_k = T_start + k T_step, so the
+     * non-linear signal M_NL = M01 - M0 - M1 is defined sample by sample.
+     * Delays are tau_start + i tau_step covering [tau_start, tau_end].
      *
-     *   M1(t, τ) = { M_ground            if t < τ + T_start
-     *              { M0(t - τ)           otherwise
+     * W1 (reuse_m0_for_m1): when the configuration is stationary
+     * (stationarity_residual() <= stationarity_tol), every τ is a multiple of
+     * T_step and the probe window starts after T_start (T_start <= τ - 9 w),
+     * M1(t, τ) is the τ-translate of one reference single-pulse trajectory
+     * instead of a fresh integration. Delays that do not qualify are
+     * integrated, so the result never depends on the optimisation.
      *
-     * Pre-condition: the unperturbed evolution between T_start and τ is
-     * trivial (i.e. the loaded configuration is a true equilibrium of
-     * the LLG flow with no drive). The caller is responsible for
-     * checking max_dSdt_norm_no_drive() ≤ tol before invoking this
-     * helper; otherwise the synthesised trajectory will silently miss
-     * any free precession that would otherwise occur.
+     * W2 (outer_omp_threads): OpenMP threads over τ (0 = all). The lattice is
+     * shared read-only; no per-thread copies are made.
      *
-     * The synthesised trajectory mirrors M0's time grid exactly.
-     */
-    PumpProbeTrajectory synthesize_M1_from_M0(
-        const PumpProbeTrajectory& M0_trajectory,
-        const array<SpinVector, 3>& M_ground,
-        double tau, double T_step) const;
-
-    /**
-     * Complete pump-probe nonlinear spectroscopy workflow
-     * 
-     * This method performs a typical 2D coherent spectroscopy experiment:
-     * 1. Uses current spin configuration as ground state (assumed pre-loaded)
-     * 2. Runs reference single-pulse dynamics (pump at t=0)
-     * 3. Scans delay times (tau) to measure pump-probe response
-     * 
-     * For each tau value, computes:
-     * - M1(t, tau): Response to probe pulse at time tau
-     * - M01(t, tau): Response to pump (t=0) + probe (t=tau)
-     * 
-     * This enables extraction of nonlinear response via:
-     * M_nonlinear = M01 - M0 - M1
-     * 
-     * NOTE: Ground state should be prepared beforehand via simulated_annealing()
-     *       or loaded from file before calling this method.
-     * 
-     * @param field_in          Pulse field direction (one per sublattice)
-     * @param pulse_amp         Pulse amplitude
-     * @param pulse_width       Gaussian pulse width
-     * @param pulse_freq        Pulse oscillation frequency
-     * @param tau_start         Initial delay time
-     * @param tau_end           Final delay time
-     * @param tau_step          Delay time step
-     * @param T_start           Integration start time
-     * @param T_end             Integration end time
-     * @param T_step            Integration time step
-     * @param Temp_start        Annealing start temperature (for metadata only)
-     * @param Temp_end          Annealing end temperature (for metadata only)
-     * @param n_anneal          Sweeps per temperature (for metadata only)
-     * @param T_zero_quench     Was T=0 quench used? (for metadata only)
-     * @param quench_sweeps     Number of deterministic sweeps (for metadata only)
-     * @param dir_name          Output directory
-     * @param method            ODE integration method
+     * Temp_start .. quench_sweeps are written as metadata only.
+     * pulse_window_chunking is ignored (see single_pulse_drive).
      */
     void pump_probe_spectroscopy(const vector<SpinVector>& field_in,
                                  double pulse_amp, double pulse_width, double pulse_freq,
@@ -5123,48 +4173,21 @@ public:
                                  bool T_zero_quench = false, size_t quench_sweeps = 1000,
                                  string dir_name = "spectroscopy", string method = "dopri5",
                                  bool use_gpu = false,
-                                 // Below: defaults for new tail args appended at the
-                                 // bottom of the param list. Old call sites compile
-                                 // unchanged; runners/configs may override.
-                                 // W1: synthesise M1(τ) by time-shifting M0 instead of integrating.
-                                 //   Auto-disabled at runtime if max ‖dS/dt‖_∞ > stationarity_tol.
                                  bool reuse_m0_for_m1 = true,
                                  double stationarity_tol = 1e-6,
-                                 // W2: outer OpenMP threads for the τ loop. 0 = use all available.
                                  int outer_omp_threads = 0,
-                                 // W3: pulse-window-aware chunked integration of single/double_pulse_drive.
                                  bool pulse_window_chunking = true,
-                                 // Ingredient XVIII: pump-probe ODE tolerances.
                                  double abs_tol = classical_spin_pulse_chunking::kDefaultPumpProbeAbsTol,
                                  double rel_tol = classical_spin_pulse_chunking::kDefaultPumpProbeRelTol);
 
     /**
-     * MPI-parallelized pump-probe spectroscopy
-     * 
-     * Distributes tau delay values across MPI ranks for parallel computation.
-     * Each rank computes a subset of tau values, then rank 0 gathers and writes results.
-     * 
-     * This is more efficient than trial-based parallelization when num_trials == 1
-     * since each tau delay is independent and can be computed in parallel.
-     * 
-     * @param field_in        Pulse direction for each sublattice
-     * @param pulse_amp       Pulse amplitude
-     * @param pulse_width     Pulse width (Gaussian)
-     * @param pulse_freq      Pulse frequency
-     * @param tau_start       Starting delay time
-     * @param tau_end         Ending delay time
-     * @param tau_step        Delay time step
-     * @param T_start         Integration start time
-     * @param T_end           Integration end time
-     * @param T_step          Integration time step
-     * @param Temp_start      Annealing start temperature (for equilibration info)
-     * @param Temp_end        Annealing end temperature
-     * @param n_anneal        Number of annealing steps
-     * @param T_zero_quench   Whether T=0 quench was used
-     * @param quench_sweeps   Number of quench sweeps
-     * @param dir_name        Output directory
-     * @param method          ODE integration method
-     * @param use_gpu         Use GPU acceleration
+     * MPI-parallel version of pump_probe_spectroscopy over the ranks of
+     * `comm`. Rank 0's configuration is the ground state (broadcast on
+     * entry). Delays are handed out dynamically: every rank, rank 0 included,
+     * computes; results stream to rank 0, which writes them as they arrive
+     * (memory O(one trajectory) per rank). An exception on any rank is
+     * propagated: every rank throws std::runtime_error after the scan, so no
+     * rank is left blocked in a collective.
      */
     void pump_probe_spectroscopy_mpi(const vector<SpinVector>& field_in,
                                      double pulse_amp, double pulse_width, double pulse_freq,
@@ -5175,13 +4198,64 @@ public:
                                      bool T_zero_quench = false, size_t quench_sweeps = 1000,
                                      string dir_name = "spectroscopy", string method = "dopri5",
                                      bool use_gpu = false,
-                                     // W1 + W3 also apply per-rank in the MPI driver.
-                                     // (W2 is replaced by MPI tau-distribution at this level.)
                                      bool reuse_m0_for_m1 = true,
                                      double stationarity_tol = 1e-6,
                                      bool pulse_window_chunking = true,
                                      double abs_tol = classical_spin_pulse_chunking::kDefaultPumpProbeAbsTol,
-                                     double rel_tol = classical_spin_pulse_chunking::kDefaultPumpProbeRelTol);
+                                     double rel_tol = classical_spin_pulse_chunking::kDefaultPumpProbeRelTol,
+                                     MPI_Comm comm = MPI_COMM_WORLD);
+
+private:
+    /// Everything a delay scan needs, validated by make_scan_spec().
+    struct PumpProbeScanSpec {
+        vector<SpinVector> field;          // pulse polarisation, global frame, per sublattice
+        double amp = 0, width = 1, freq = 0;
+        vector<double> taus;
+        double tau_start = 0, tau_end = 0, tau_step = 1;
+        TimeGrid grid;
+        DynamicsSettings settings;
+        bool reuse_m0_for_m1 = true;
+        double stationarity_tol = 1e-6;
+        // metadata only
+        double T_end_requested = 0, Temp_start = 0, Temp_end = 0;
+        size_t n_anneal = 0, quench_sweeps = 0;
+        bool T_zero_quench = false;
+        string dir_name;
+    };
+    struct PumpProbeScan;  // per-scan state and the W1 reference (lattice_md.cpp)
+
+    PumpProbeScanSpec make_scan_spec(const vector<SpinVector>& field_in,
+                                     double pulse_amp, double pulse_width, double pulse_freq,
+                                     double tau_start, double tau_end, double tau_step,
+                                     double T_start, double T_end, double T_step,
+                                     double Temp_start, double Temp_end, size_t n_anneal,
+                                     bool T_zero_quench, size_t quench_sweeps,
+                                     const string& dir_name, const string& method,
+                                     bool reuse_m0_for_m1, double stationarity_tol,
+                                     double abs_tol, double rel_tol) const;
+    void run_pump_probe_scan(const PumpProbeScanSpec& spec, MPI_Comm comm, int outer_omp_threads) const;
+
+    /// Copy root's dynamical state (spins, twist matrices and angles, damping,
+    /// bath temperature) to every rank of comm, so all ranks integrate the
+    /// same Hamiltonian from the same state.
+    void broadcast_dynamical_state(MPI_Comm comm, int root);
+
+    /**
+     * W1 time translation of a reference single-pulse response R (flat, 3 *
+     * spin_dim values per sample, sample j at t0 + (ref_j0 + j) dt of the scan
+     * grid): out[k] = R(t_k - τ), τ = shift * dt, for k < n; samples before
+     * the reference starts are the ground-state `baseline`. The caller
+     * guarantees that R started from the ground state before the pulse acted
+     * and extends to t_{n-1} - τ.
+     */
+    void synthesize_probe_response(const vector<double>& ref, long ref_j0, const double* baseline,
+                                   long shift, size_t n, double* out) const;
+#ifdef HDF5_ENABLED
+    std::unique_ptr<HDF5PumpProbeWriter> open_scan_writer(const PumpProbeScanSpec& spec, double E_ground,
+                                                          const SpinVector& M_ground) const;
+#endif
+
+public:
 
     // Note: GPU-accelerated methods use the modular GPU implementation in lattice_gpu.cuh/cu
     // For C++ compilation, use_gpu parameter will automatically fallback to CPU implementation.
@@ -5202,249 +4276,44 @@ public:
         return false;
     }
 
-#if defined(CUDA_ENABLED) && defined(__CUDACC__)
-private:
-    // GPU data cache for avoiding repeated transfers
-    mutable gpu::GPULatticeData gpu_data_cache_;
-    mutable bool gpu_data_initialized_ = false;
-    
     /**
-     * Ensure GPU lattice data is initialized (lazy initialization)
-     * Uses the modular gpu:: implementation from lattice_gpu.cuh/cu
+     * Whether the GPU right-hand side implements the current model. The GPU
+     * kernels have no trilinear term, no damping, no Langevin noise and no
+     * twisted boundaries, and handle spin_dim 3 and 8 (Gell-Mann bracket
+     * only); the dynamics
+     * drivers fall back to the CPU (with a warning naming `reason`) instead of
+     * silently integrating a different equation of motion.
      */
-    void ensure_gpu_data_initialized() const {
-        if (gpu_data_initialized_) return;
+    bool gpu_supports_model(string& reason) const {
+        if (spin_dim != 3 && spin_dim != 8) reason = "spin_dim " + std::to_string(spin_dim);
+        else if (has_trilinear_interactions()) reason = "trilinear couplings";
+        else if (alpha_gilbert != 0.0) reason = "Gilbert damping";
+        else if (langevin_temperature != 0.0) reason = "Langevin bath";
+        else if (twist_active) reason = "twisted boundaries";
+        // The device RHS hard-codes the Gell-Mann bracket c = 2.
+        else if (spin_dim == 8 && unit_cell.poisson_bracket != 2.0) reason = "SU(3) legacy bracket convention";
+        else return true;
+        return false;
+    }
 
-        if (has_trilinear_interactions()) {
-            throw std::runtime_error(
-                "Lattice::ensure_gpu_data_initialized: this lattice has "
-                "trilinear couplings, but the GPU code path in "
-                "src/gpu/lattice_gpu.cu does not implement them yet. "
-                "Set use_gpu=false, or run on a Hamiltonian without "
-                "trilinear terms. (See audit item T3.)");
-        }
-
-        // Flatten field data
-        vector<double> flat_field;
-        flat_field.reserve(lattice_size * spin_dim);
-        for (size_t i = 0; i < lattice_size; ++i) {
-            for (size_t d = 0; d < spin_dim; ++d) {
-                flat_field.push_back(field[i](d));
-            }
-        }
-        
-        // Flatten onsite interaction matrices
-        vector<double> flat_onsite;
-        flat_onsite.reserve(lattice_size * spin_dim * spin_dim);
-        for (size_t i = 0; i < lattice_size; ++i) {
-            for (size_t r = 0; r < spin_dim; ++r) {
-                for (size_t c = 0; c < spin_dim; ++c) {
-                    flat_onsite.push_back(onsite_interaction[i](r, c));
-                }
-            }
-        }
-        
-        // Flatten bilinear interaction data
-        vector<double> flat_bilinear;
-        vector<size_t> flat_partners;
-        vector<size_t> num_bilinear_per_site;
-        
-        flat_bilinear.reserve(lattice_size * num_bi * spin_dim * spin_dim);
-        flat_partners.reserve(lattice_size * num_bi);
-        num_bilinear_per_site.reserve(lattice_size);
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            num_bilinear_per_site.push_back(bilinear_partners[i].size());
-            for (size_t n = 0; n < num_bi; ++n) {
-                if (n < bilinear_partners[i].size()) {
-                    flat_partners.push_back(bilinear_partners[i][n]);
-                    for (size_t r = 0; r < spin_dim; ++r) {
-                        for (size_t c = 0; c < spin_dim; ++c) {
-                            flat_bilinear.push_back(bilinear_interaction[i][n](r, c));
-                        }
-                    }
-                } else {
-                    flat_partners.push_back(0);
-                    for (size_t j = 0; j < spin_dim * spin_dim; ++j) {
-                        flat_bilinear.push_back(0.0);
-                    }
-                }
-            }
-        }
-        
-        // Create GPU data using the modular implementation
-        gpu_data_cache_ = gpu::create_gpu_lattice_data(
-            lattice_size, spin_dim, N_atoms, num_bi,
-            flat_field, flat_onsite, flat_bilinear, 
-            flat_partners, num_bilinear_per_site
-        );
-        
-        gpu_data_initialized_ = true;
-    }
-    
-    /**
-     * Update GPU pulse parameters
-     */
-    void update_gpu_pulse() const {
-        vector<double> flat_field_drive;
-        flat_field_drive.reserve(2 * N_atoms * spin_dim);
-        for (size_t p = 0; p < 2; ++p) {
-            for (size_t d = 0; d < field_drive[p].size(); ++d) {
-                flat_field_drive.push_back(field_drive[p](d));
-            }
-        }
-        
-        gpu::set_gpu_pulse(
-            gpu_data_cache_,
-            flat_field_drive,
-            field_drive_amp,
-            field_drive_width,
-            field_drive_freq,
-            t_pulse[0],
-            t_pulse[1]
-        );
-    }
-    
-    /**
-     * GPU version of single_pulse_drive using true GPU integration
-     * Uses gpu::integrate_gpu for pure GPU execution without per-step host transfers
-     */
-    vector<pair<double, array<SpinVector, 3>>> single_pulse_drive_gpu(
-               const vector<SpinVector>& field_in, double t_B,
-               double pulse_amp, double pulse_width, double pulse_freq,
-               double T_start, double T_end, double step_size,
-               string method = "dopri5") {
-        
-        // Set up pulse on CPU side first
-        set_pulse(field_in, t_B, vector<SpinVector>(N_atoms, SpinVector::Zero(spin_dim)), 
-                 0.0, pulse_amp, pulse_width, pulse_freq);
-        
-        // Ensure GPU data is initialized and update pulse
-        ensure_gpu_data_initialized();
-        update_gpu_pulse();
-        
-        // Create GPU ODE system
-        gpu::GPUODESystem gpu_system(gpu_data_cache_);
-        
-        // Transfer initial state to GPU
-        ODEState h_state = spins_to_state(spins);
-        gpu::GPUState d_state(h_state.begin(), h_state.end());
-        
-        // Calculate save interval from step size
-        double total_time = T_end - T_start;
-        size_t total_steps = static_cast<size_t>(total_time / step_size) + 1;
-        size_t save_interval = 1;  // Save every step for trajectory output
-        
-        // Integrate on GPU - all computation stays on device
-        std::vector<std::pair<double, std::vector<double>>> raw_trajectory;
-        gpu::integrate_gpu(gpu_system, d_state, T_start, T_end, step_size, 
-                          save_interval, raw_trajectory);
-        
-        // Convert raw trajectory to magnetization trajectory
-        vector<pair<double, array<SpinVector, 3>>> trajectory;
-        trajectory.reserve(raw_trajectory.size());
-        
-        for (const auto& [t, state_vec] : raw_trajectory) {
-            double M_local_arr[8] = {0};
-            double M_antiferro_arr[8] = {0};
-            double M_global_arr[8] = {0};
-            
-            compute_magnetizations_from_flat(state_vec.data(), 
-                lattice_size, spin_dim, M_local_arr, M_antiferro_arr);
-            compute_magnetization_global_from_flat(state_vec.data(), M_global_arr);
-            compute_magnetization_staggered_from_flat(state_vec.data(), M_antiferro_arr);
-            
-            SpinVector M_local = Eigen::Map<Eigen::VectorXd>(M_local_arr, spin_dim) / double(lattice_size);
-            SpinVector M_antiferro = Eigen::Map<Eigen::VectorXd>(M_antiferro_arr, spin_dim);
-            SpinVector M_global = Eigen::Map<Eigen::VectorXd>(M_global_arr, spin_dim);
-            
-            trajectory.push_back({t, {M_antiferro, M_local, M_global}});
-        }
-        
-        // Reset pulse
-        field_drive[0] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive[1] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive_amp = 0.0;
-        
-        return trajectory;
-    }
-    
-    /**
-     * GPU version of double_pulse_drive using true GPU integration
-     */
-    vector<pair<double, array<SpinVector, 3>>> double_pulse_drive_gpu(
-               const vector<SpinVector>& field_in_1, double t_B_1,
-               const vector<SpinVector>& field_in_2, double t_B_2,
-               double pulse_amp, double pulse_width, double pulse_freq,
-               double T_start, double T_end, double step_size,
-               string method = "dopri5") {
-        
-        // Set up two-pulse configuration
-        set_pulse(field_in_1, t_B_1, field_in_2, t_B_2, 
-                 pulse_amp, pulse_width, pulse_freq);
-        
-        // Ensure GPU data is initialized and update pulse
-        ensure_gpu_data_initialized();
-        update_gpu_pulse();
-        
-        // Create GPU ODE system
-        gpu::GPUODESystem gpu_system(gpu_data_cache_);
-        
-        // Transfer initial state to GPU
-        ODEState h_state = spins_to_state(spins);
-        gpu::GPUState d_state(h_state.begin(), h_state.end());
-        
-        // Integrate on GPU
-        std::vector<std::pair<double, std::vector<double>>> raw_trajectory;
-        gpu::integrate_gpu(gpu_system, d_state, T_start, T_end, step_size, 
-                          1, raw_trajectory);
-        
-        // Convert raw trajectory to magnetization trajectory
-        vector<pair<double, array<SpinVector, 3>>> trajectory;
-        trajectory.reserve(raw_trajectory.size());
-        
-        for (const auto& [t, state_vec] : raw_trajectory) {
-            double M_local_arr[8] = {0};
-            double M_antiferro_arr[8] = {0};
-            double M_global_arr[8] = {0};
-            
-            compute_magnetizations_from_flat(state_vec.data(), 
-                lattice_size, spin_dim, M_local_arr, M_antiferro_arr);
-            compute_magnetization_global_from_flat(state_vec.data(), M_global_arr);
-            compute_magnetization_staggered_from_flat(state_vec.data(), M_antiferro_arr);
-            
-            SpinVector M_local = Eigen::Map<Eigen::VectorXd>(M_local_arr, spin_dim) / double(lattice_size);
-            SpinVector M_antiferro = Eigen::Map<Eigen::VectorXd>(M_antiferro_arr, spin_dim);
-            SpinVector M_global = Eigen::Map<Eigen::VectorXd>(M_global_arr, spin_dim);
-            
-            trajectory.push_back({t, {M_antiferro, M_local, M_global}});
-        }
-        
-        // Reset pulse
-        field_drive[0] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive[1] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive_amp = 0.0;
-        
-        return trajectory;
-    }
-#endif // defined(CUDA_ENABLED) && defined(__CUDACC__)
 
 // =============================================================================
-// GPU Implementation using opaque API (for C++ TUs compiled with g++)
-// This section is used when CUDA_ENABLED but not compiling with NVCC
+// GPU backend glue (opaque API of lattice_gpu_api.h; untested here: no CUDA
+// toolchain in CI). Methods and tolerances follow gpu::integrate_gpu.
 // =============================================================================
-#if defined(CUDA_ENABLED) && !defined(__CUDACC__)
+#ifdef CUDA_ENABLED
 private:
-    // GPU data handle (opaque pointer managed by CUDA library)
-    mutable gpu::GPULatticeDataHandle* gpu_handle_ = nullptr;
-    mutable bool gpu_data_initialized_ = false;
+    // Device copy of the Hamiltonian, uploaded on first GPU use. Freed by the
+    // destructor; a copied Lattice starts without one (DeviceHandle never
+    // shares a handle between objects).
+    mutable classical_spin::gpu::DeviceHandle<gpu::GPULatticeDataHandle, &gpu::destroy_gpu_lattice_data> gpu_handle_;
     
     /**
      * Ensure GPU lattice data is initialized (lazy initialization)
      * Uses the opaque API from lattice_gpu_api.h
      */
     void ensure_gpu_data_initialized() const {
-        if (gpu_data_initialized_) return;
+        if (gpu_handle_) return;
 
         if (has_trilinear_interactions()) {
             throw std::runtime_error(
@@ -5504,13 +4373,10 @@ private:
         }
         
         // Create GPU data using opaque API
-        gpu_handle_ = gpu::create_gpu_lattice_data(
+        gpu_handle_.reset(gpu::create_gpu_lattice_data(
             lattice_size, spin_dim, N_atoms, num_bi,
-            flat_field, flat_onsite, flat_bilinear, 
-            flat_partners, num_bilinear_per_site
-        );
-        
-        gpu_data_initialized_ = true;
+            flat_field, flat_onsite, flat_bilinear,
+            flat_partners, num_bilinear_per_site));
     }
     
     /**
@@ -5528,7 +4394,7 @@ private:
         }
         
         gpu::set_gpu_pulse(
-            gpu_handle_,
+            gpu_handle_.get(),
             flat_field_drive,
             field_drive_amp,
             field_drive_width,
@@ -5543,7 +4409,7 @@ private:
      */
     void molecular_dynamics_gpu(double T_start, double T_end, double dt_initial,
                            string out_dir = "", size_t save_interval = 100,
-                           string method = "dopri5") {
+                           string method = "dopri5", double abs_tol = 1e-6, double rel_tol = 1e-6) {
 #ifndef HDF5_ENABLED
         std::cerr << "Error: HDF5 support is required for molecular dynamics output." << endl;
         return;
@@ -5561,7 +4427,7 @@ private:
         
         // Transfer initial state to GPU
         ODEState h_state = spins_to_state(spins);
-        gpu::set_gpu_spins(gpu_handle_, h_state);
+        gpu::set_gpu_spins(gpu_handle_.get(), h_state);
         
         // Create HDF5 writer
         std::unique_ptr<HDF5MDWriter> hdf5_writer;
@@ -5577,34 +4443,20 @@ private:
         
         // Integrate on GPU
         std::vector<std::pair<double, std::vector<double>>> trajectory;
-        gpu::integrate_gpu(gpu_handle_, T_start, T_end, dt_initial, 
-                          save_interval, trajectory, method);
+        gpu::integrate_gpu(gpu_handle_.get(), T_start, T_end, dt_initial,
+                          save_interval, trajectory, method, abs_tol, rel_tol);
         
         // Write trajectory to HDF5 (post-processing on CPU)
         size_t save_count = 0;
         for (const auto& [t, state_vec] : trajectory) {
-            double M_local_arr[8] = {0};
-            double M_antiferro_arr[8] = {0};
-            double M_global_arr[8] = {0};
-            
-            compute_magnetizations_from_flat(state_vec.data(), 
-                lattice_size, spin_dim, M_local_arr, M_antiferro_arr);
-            compute_magnetization_global_from_flat(state_vec.data(), M_global_arr);
-            compute_magnetization_staggered_from_flat(state_vec.data(), M_antiferro_arr);
-            
-            SpinVector M_local = Eigen::Map<Eigen::VectorXd>(M_local_arr, spin_dim) / double(lattice_size);
-            SpinVector M_antiferro = Eigen::Map<Eigen::VectorXd>(M_antiferro_arr, spin_dim);
-            SpinVector M_global = Eigen::Map<Eigen::VectorXd>(M_global_arr, spin_dim);
-            
+            const array<SpinVector, 3> M = measure_magnetizations(state_vec.data());
             if (hdf5_writer) {
-                hdf5_writer->write_flat_step(t, M_antiferro, M_local, M_global, state_vec.data());
+                hdf5_writer->write_flat_step(t, M[0], M[1], M[2], state_vec.data());
                 save_count++;
             }
-            
-            // Progress output
             if (save_count % 10 == 0) {
                 double E = total_energy_flat(state_vec.data()) / lattice_size;
-                cout << "t=" << t << ", E/N=" << E << ", |M|=" << M_local.norm() << endl;
+                cout << "t=" << t << ", E/N=" << E << ", |M|=" << M[1].norm() << endl;
             }
         }
         
@@ -5619,255 +4471,106 @@ private:
     }
 
     /**
-     * GPU batched τ-scan for 2DCS.
+     * GPU batched τ-scan for 2DCS (untested: no CUDA toolchain in CI).
      *
-     * Runs all B τ-replicas simultaneously on the GPU.  Each replica has the
-     * same lattice (ground state + exchange + anisotropy) but a different
-     * second-pulse time t_pulse_2 = τ[b].  t_pulse_1 = 0 for all replicas.
-     *
-     * M0 is computed by a single GPU trajectory call.
-     * M01 for all τ is computed in one batched GPU call.
-     * M1 is synthesised from M0 (W1 time-shift, requires stationary GS).
-     *
-     * Output HDF5 schema matches pump_probe_spectroscopy_mpi.
+     * Runs 1 + n_τ replicas in one batched GPU launch on an identical time
+     * grid: replica 0 is M0 (second pulse pushed past the window), replica
+     * b + 1 is M01 at τ_b. M1 is synthesised from M0 by time translation,
+     * which is exact only when every delay qualifies for W1 with M0 itself as
+     * the reference: stationary ground state, τ_b a multiple of T_step,
+     * τ_b >= 0 and the probe window inside the run (T_start <= τ_b - 9 w).
+     * Anything else is refused with std::invalid_argument (use the CPU path).
+     * Output: the HDF5PumpProbeWriter schema of the CPU drivers.
      */
-    void pump_probe_spectroscopy_gpu_batched(
-        const vector<SpinVector>& field_in,
-        double pulse_amp, double pulse_width, double pulse_freq,
-        double tau_start, double tau_end, double tau_step,
-        double T_start, double T_end, double T_step,
-        bool reuse_m0_for_m1,
-        double stationarity_tol,
-        const string& dir_name
-    ) {
+    void pump_probe_spectroscopy_gpu_batched(const PumpProbeScanSpec& spec) {
 #ifndef HDF5_ENABLED
-        std::cerr << "[pump_probe_spectroscopy_gpu_batched] HDF5 support is required. Aborting." << std::endl;
-        return;
+        (void) spec;
+        throw std::runtime_error("pump_probe_spectroscopy_gpu_batched: HDF5 support is required");
 #else
         if (has_trilinear_interactions()) {
-            throw std::runtime_error(
+            throw std::invalid_argument(
                 "pump_probe_spectroscopy_gpu_batched: lattice has trilinear "
                 "couplings which are not supported on GPU.");
         }
-
-        std::filesystem::create_directories(dir_name);
-
-        // ---- τ grid ----
-        const int tau_steps_i = static_cast<int>(
-            std::abs((tau_end - tau_start) / tau_step)) + 1;
-        std::vector<double> tau_values(tau_steps_i);
-        for (int i = 0; i < tau_steps_i; ++i)
-            tau_values[i] = tau_start + i * tau_step;
-
-        std::cout << "\n=== GPU Batched 2DCS (" << tau_steps_i << " τ values) ===" << std::endl;
-
-        // Ground state observables
-        const double E_ground = energy_density();
-        const SpinVector M_gnd_anti  = magnetization_local_antiferro();
-        const SpinVector M_gnd_local = magnetization_local();
-        const SpinVector M_gnd_glob  = magnetization_global();
-        const array<SpinVector, 3> M_ground_arr = {M_gnd_anti, M_gnd_local, M_gnd_glob};
-
-        save_positions(dir_name + "/positions.txt");
-        save_spin_config(dir_name + "/initial_spins.txt");
-
-        const SpinConfig ground_state = spins;
-
-        // ---- W1 guard (must hold for batched path: M1 is synthesised from M0) ----
-        if (!reuse_m0_for_m1) {
-            std::cerr << "[pump_probe_spectroscopy_gpu_batched] requires reuse_m0_for_m1=true "
-                         "(M1 is synthesised from M0). Use the CPU MPI path otherwise." << std::endl;
-            return;
+        const TimeGrid& grid = spec.grid;
+        const size_t n_tau = spec.taus.size();
+        const size_t D3 = 3 * spin_dim;
+        if (!spec.reuse_m0_for_m1) {
+            throw std::invalid_argument("pump_probe_spectroscopy_gpu_batched requires reuse_m0_for_m1 = true "
+                                        "(M1 is synthesised from M0); use the CPU path otherwise");
         }
-        {
-            const double max_dS = max_dSdt_norm_no_drive();
-            std::cout << "  [W1] max |dS/dt| = " << max_dS
-                      << " (tol=" << stationarity_tol << ")" << std::endl;
-            if (max_dS > stationarity_tol) {
-                std::cerr << "  [W1] GS is NOT stationary — batched GPU path requires "
-                             "M1 synthesis. Increase stationarity_tol or use the CPU MPI path."
-                          << std::endl;
-                return;
+        const double residual = stationarity_residual();
+        if (residual > spec.stationarity_tol) {
+            throw std::invalid_argument("pump_probe_spectroscopy_gpu_batched: ground state not stationary "
+                                        "(residual " + std::to_string(residual) + " > stationarity_tol " +
+                                        std::to_string(spec.stationarity_tol) + "); use the CPU path");
+        }
+        const double half = classical_spin::dynamics::kPulseSupportWidths * spec.width;
+        vector<long> shift(n_tau);
+        for (size_t b = 0; b < n_tau; ++b) {
+            const double r = spec.taus[b] / grid.dt;
+            shift[b] = std::lround(r);
+            if (std::abs(r - double(shift[b])) > 1e-6 || spec.taus[b] < 0.0 ||
+                grid.t0 > spec.taus[b] - half) {
+                throw std::invalid_argument("pump_probe_spectroscopy_gpu_batched: delay " +
+                                            std::to_string(spec.taus[b]) + " cannot be synthesised from M0 "
+                                            "(needs tau >= 0, tau a multiple of T_step and T_start <= tau - 9 w); "
+                                            "use the CPU path");
             }
-            std::cout << "  [W1] GS stationary → synthesising M1 from M0." << std::endl;
         }
 
-        // ---- Step 1+2: M0 + all M01 in ONE batched GPU call ----
-        // The batch carries (1 + B) replicas on an IDENTICAL time grid:
-        //   replica 0      → reference M0 (second pulse pushed far past T_end so it
-        //                    never fires; equivalent to a single-pulse run)
-        //   replica 1..B   → M01 at delay τ[b-1]
-        // Running M0 through the same integrator guarantees M0/M1/M01 share the
-        // exact same time axis (critical for the 2DCS difference signal).
-        std::cout << "[1/2] Batched GPU integration (" << (tau_steps_i + 1)
-                  << " replicas = 1 reference + " << tau_steps_i << " τ)..." << std::endl;
+        std::filesystem::create_directories(spec.dir_name);
+        save_positions(spec.dir_name + "/positions.txt");
+        save_spin_config(spec.dir_name + "/initial_spins.txt");
+        const ODEState ground = spins_to_state(spins);
+        vector<double> baseline(D3), scratch(N_atoms * spin_dim);
+        measure_magnetizations(ground.data(), baseline.data(), scratch.data());
 
-        const double t_pulse2_disabled = T_end + 100.0 * std::max(pulse_width, 1.0);
-        std::vector<double> batch_tau2(tau_steps_i + 1);
-        batch_tau2[0] = t_pulse2_disabled;                 // M0 reference
-        for (int i = 0; i < tau_steps_i; ++i)
-            batch_tau2[i + 1] = tau_values[i];             // M01 replicas
+        std::cout << "[GPU batched 2DCS] " << (n_tau + 1) << " replicas (1 reference + "
+                  << n_tau << " delays), " << spec.settings.method << std::endl;
+        const double t_pulse2_disabled = grid.t_end() + 100.0 * std::max(spec.width, 1.0);
+        std::vector<double> batch_tau2(n_tau + 1);
+        batch_tau2[0] = t_pulse2_disabled;
+        for (size_t b = 0; b < n_tau; ++b) batch_tau2[b + 1] = spec.taus[b];
 
-        // Shared pulse params (t_pulse_1 = 0; t_pulse_2 is per-replica).
-        set_pulse(field_in, 0.0, field_in, 0.0 /*placeholder*/,
-                  pulse_amp, pulse_width, pulse_freq);
+        set_pulse(spec.field, 0.0, spec.field, 0.0 /*per-replica*/, spec.amp, spec.width, spec.freq);
         ensure_gpu_data_initialized();
-        update_gpu_pulse();   // uploads amp, width, freq, field dirs, t_pulse_1=0
-
-        ODEState h_init = spins_to_state(spins);
-        std::vector<double> flat_init(h_init.begin(), h_init.end());
-
-        // AFM signs and sublattice frames for on-device mag extraction
-        std::vector<double> flat_afm(N_atoms);
-        for (size_t a = 0; a < N_atoms; ++a)
-            flat_afm[a] = afm_sublattice_signs[a];
-
+        update_gpu_pulse();
+        std::vector<double> flat_init(ground.begin(), ground.end());
+        std::vector<double> flat_afm(afm_sublattice_signs.begin(), afm_sublattice_signs.end());
         std::vector<double> flat_frames(N_atoms * spin_dim * spin_dim);
         for (size_t a = 0; a < N_atoms; ++a)
             for (size_t r = 0; r < spin_dim; ++r)
                 for (size_t c = 0; c < spin_dim; ++c)
-                    flat_frames[a * spin_dim * spin_dim + r * spin_dim + c] =
-                        sublattice_frames[a](r, c);
-
+                    flat_frames[(a * spin_dim + r) * spin_dim + c] = sublattice_frames[a](r, c);
         gpu::BatchedMagResult batched = gpu::integrate_gpu_batched(
-            gpu_handle_,
-            flat_init, batch_tau2,
-            flat_afm, flat_frames,
-            T_start, T_end, T_step,
-            /*save_interval=*/ 1,
-            /*method=*/ "rk4"
-        );
-
-        std::cout << "  Done: " << batched.n_time_points << " time pts × "
-                  << (tau_steps_i + 1) << " replicas." << std::endl;
-
-        // Helper: extract PumpProbeTrajectory for batch replica index `b`.
-        const size_t B_sz = batched.B;
-        auto traj_for = [&](size_t b) -> PumpProbeTrajectory {
-            PumpProbeTrajectory traj;
-            traj.reserve(batched.n_time_points);
-            for (size_t ti = 0; ti < batched.n_time_points; ++ti) {
-                const double t    = batched.times[ti];
-                const double* base = batched.mag_data.data()
-                    + ti * B_sz * 3 * spin_dim
-                    + b  * 3 * spin_dim;
-                SpinVector M_anti  = Eigen::Map<const Eigen::VectorXd>(base + 0 * spin_dim, spin_dim);
-                SpinVector M_local = Eigen::Map<const Eigen::VectorXd>(base + 1 * spin_dim, spin_dim);
-                SpinVector M_glob  = Eigen::Map<const Eigen::VectorXd>(base + 2 * spin_dim, spin_dim);
-                traj.push_back({t, {M_anti, M_local, M_glob}});
-            }
-            return traj;
-        };
-
-        // Replica 0 is the M0 reference.
-        PumpProbeTrajectory M0_trajectory = traj_for(0);
-        spins = ground_state;
-
-        // ---- Step 3: Write HDF5 (exact schema of pump_probe_spectroscopy_mpi) ----
-        std::cout << "[2/2] Writing HDF5..." << std::endl;
-        const hsize_t time_points = static_cast<hsize_t>(batched.n_time_points);
-        string hdf5_file = dir_name + "/pump_probe_spectroscopy.h5";
-        try {
-            H5::H5File file(hdf5_file, H5F_ACC_TRUNC);
-
-            H5::Group meta     = file.createGroup("/metadata");
-            H5::Group ref_grp  = file.createGroup("/reference");
-            H5::Group tau_grp  = file.createGroup("/tau_scan");
-
-            // ---- /metadata (attributes) ----
-            {
-                H5::DataSpace scalar(H5S_SCALAR);
-                auto wa = [&](const char* nm, double v) {
-                    meta.createAttribute(nm, H5::PredType::NATIVE_DOUBLE, scalar)
-                        .write(H5::PredType::NATIVE_DOUBLE, &v);
-                };
-                auto wi = [&](const char* nm, size_t v) {
-                    meta.createAttribute(nm, H5::PredType::NATIVE_HSIZE, scalar)
-                        .write(H5::PredType::NATIVE_HSIZE, &v);
-                };
-                wi("lattice_size", lattice_size); wi("spin_dim", spin_dim); wi("N_atoms", N_atoms);
-                wa("pulse_amp",    pulse_amp);     wa("pulse_width", pulse_width);
-                wa("pulse_freq",   pulse_freq);    wa("T_start", T_start); wa("T_end", T_end);
-                wa("T_step",       T_step);        wa("tau_start", tau_start);
-                wa("tau_end",      tau_end);       wa("tau_step", tau_step);
-                wi("tau_steps",    static_cast<size_t>(tau_steps_i));
-                wa("ground_state_energy", E_ground);
-            }
-
-            // ---- /tau_scan/tau_values ----
-            {
-                hsize_t dim[1] = {(hsize_t)tau_steps_i};
-                H5::DataSpace sp(1, dim);
-                tau_grp.createDataSet("tau_values", H5::PredType::NATIVE_DOUBLE, sp)
-                       .write(tau_values.data(), H5::PredType::NATIVE_DOUBLE);
-            }
-
-            // ---- /reference (M0): times + M_antiferro/M_local/M_global ----
-            {
-                std::vector<double> times(time_points);
-                for (hsize_t i = 0; i < time_points; ++i) times[i] = M0_trajectory[i].first;
-                hsize_t td[1] = {time_points};
-                H5::DataSpace ts(1, td);
-                ref_grp.createDataSet("times", H5::PredType::NATIVE_DOUBLE, ts)
-                       .write(times.data(), H5::PredType::NATIVE_DOUBLE);
-
-                auto write_ref_mag = [&](const char* name, int mag_idx) {
-                    hsize_t dims[2] = {time_points, (hsize_t)spin_dim};
-                    H5::DataSpace ds(2, dims);
-                    std::vector<double> data(time_points * spin_dim);
-                    for (hsize_t t = 0; t < time_points; ++t)
-                        for (size_t d = 0; d < spin_dim; ++d)
-                            data[t * spin_dim + d] = M0_trajectory[t].second[mag_idx](d);
-                    ref_grp.createDataSet(name, H5::PredType::NATIVE_DOUBLE, ds)
-                           .write(data.data(), H5::PredType::NATIVE_DOUBLE);
-                };
-                write_ref_mag("M_antiferro", 0);
-                write_ref_mag("M_local",     1);
-                write_ref_mag("M_global",    2);
-            }
-
-            // ---- /tau_scan/tau_N: flat M1_*/M01_* datasets + tau_value attr ----
-            auto write_tau_mag = [&](H5::Group& g, const char* name,
-                                     const PumpProbeTrajectory& traj, int mag_idx) {
-                const size_t npts = traj.size();
-                hsize_t dims[2] = {(hsize_t)npts, (hsize_t)spin_dim};
-                H5::DataSpace ds(2, dims);
-                std::vector<double> data(npts * spin_dim);
-                for (size_t t = 0; t < npts; ++t)
-                    for (size_t d = 0; d < spin_dim; ++d)
-                        data[t * spin_dim + d] = traj[t].second[mag_idx](d);
-                g.createDataSet(name, H5::PredType::NATIVE_DOUBLE, ds)
-                 .write(data.data(), H5::PredType::NATIVE_DOUBLE);
-            };
-
-            for (size_t b = 0; b < (size_t)tau_steps_i; ++b) {
-                // Batch replica index is b+1 (replica 0 is the M0 reference).
-                PumpProbeTrajectory M01_traj = traj_for(b + 1);
-                PumpProbeTrajectory M1_traj  =
-                    synthesize_M1_from_M0(M0_trajectory, M_ground_arr, tau_values[b], T_step);
-
-                H5::Group tg = tau_grp.createGroup("tau_" + std::to_string(b));
-                {
-                    H5::DataSpace scalar(H5S_SCALAR); double tv = tau_values[b];
-                    tg.createAttribute("tau_value", H5::PredType::NATIVE_DOUBLE, scalar)
-                      .write(H5::PredType::NATIVE_DOUBLE, &tv);
-                }
-                write_tau_mag(tg, "M1_antiferro",  M1_traj,  0);
-                write_tau_mag(tg, "M1_local",      M1_traj,  1);
-                write_tau_mag(tg, "M1_global",     M1_traj,  2);
-                write_tau_mag(tg, "M01_antiferro", M01_traj, 0);
-                write_tau_mag(tg, "M01_local",     M01_traj, 1);
-                write_tau_mag(tg, "M01_global",    M01_traj, 2);
-            }
-
-            file.close();
-            std::cout << "  HDF5 written: " << hdf5_file << std::endl;
-        } catch (const H5::Exception& e) {
-            std::cerr << "[pump_probe_spectroscopy_gpu_batched] HDF5 error: "
-                      << e.getDetailMsg() << std::endl;
+            gpu_handle_.get(), flat_init, batch_tau2, flat_afm, flat_frames,
+            grid.t0, grid.t_end(), grid.dt, /*save_interval=*/1, spec.settings.method,
+            spec.settings.abs_tol, spec.settings.rel_tol);
+        clear_pulse();
+        if (batched.n_time_points != grid.n || batched.B != n_tau + 1) {
+            throw std::runtime_error("pump_probe_spectroscopy_gpu_batched: GPU returned " +
+                                     std::to_string(batched.n_time_points) + " samples x " +
+                                     std::to_string(batched.B) + " replicas, expected " +
+                                     std::to_string(grid.n) + " x " + std::to_string(n_tau + 1));
         }
-
-        spins = ground_state;
+        auto replica = [&](size_t b) {
+            vector<double> flat(grid.n * D3);
+            for (size_t k = 0; k < grid.n; ++k)
+                std::copy_n(batched.mag_data.data() + (k * batched.B + b) * D3, D3, flat.data() + k * D3);
+            return flat;
+        };
+        const vector<double> M0 = replica(0);
+        auto writer = open_scan_writer(spec, energy_density(), magnetization_local());
+        writer->write_reference_trajectory(to_trajectory(M0, grid));
+        vector<double> M1(grid.n * D3);
+        for (size_t b = 0; b < n_tau; ++b) {
+            synthesize_probe_response(M0, 0, baseline.data(), shift[b], grid.n, M1.data());
+            writer->write_tau_trajectory(int(b), spec.taus[b], to_trajectory(M1, grid),
+                                         to_trajectory(replica(b + 1), grid));
+        }
+        writer->close();
+        std::cout << "[GPU batched 2DCS] written to " << spec.dir_name << "/pump_probe_spectroscopy.h5" << std::endl;
 #endif  // HDF5_ENABLED
     }
 
@@ -5878,7 +4581,7 @@ private:
                const vector<SpinVector>& field_in, double t_B,
                double pulse_amp, double pulse_width, double pulse_freq,
                double T_start, double T_end, double step_size,
-               string method = "dopri5") {
+               string method = "dopri5", double abs_tol = 1e-8, double rel_tol = 1e-8) {
         
         // Set up pulse
         set_pulse(field_in, t_B, vector<SpinVector>(N_atoms, SpinVector::Zero(spin_dim)), 
@@ -5890,39 +4593,16 @@ private:
         
         // Transfer initial state to GPU
         ODEState h_state = spins_to_state(spins);
-        gpu::set_gpu_spins(gpu_handle_, h_state);
+        gpu::set_gpu_spins(gpu_handle_.get(), h_state);
         
         // Integrate on GPU
         std::vector<std::pair<double, std::vector<double>>> raw_trajectory;
-        gpu::integrate_gpu(gpu_handle_, T_start, T_end, step_size, 
-                          1, raw_trajectory, method);
+        gpu::integrate_gpu(gpu_handle_.get(), T_start, T_end, step_size,
+                          1, raw_trajectory, method, abs_tol, rel_tol);
         
-        // Convert raw trajectory to magnetization trajectory
-        vector<pair<double, array<SpinVector, 3>>> trajectory;
-        trajectory.reserve(raw_trajectory.size());
-        
-        for (const auto& [t, state_vec] : raw_trajectory) {
-            double M_local_arr[8] = {0};
-            double M_antiferro_arr[8] = {0};
-            double M_global_arr[8] = {0};
-            
-            compute_magnetizations_from_flat(state_vec.data(), 
-                lattice_size, spin_dim, M_local_arr, M_antiferro_arr);
-            compute_magnetization_global_from_flat(state_vec.data(), M_global_arr);
-            compute_magnetization_staggered_from_flat(state_vec.data(), M_antiferro_arr);
-            
-            SpinVector M_local = Eigen::Map<Eigen::VectorXd>(M_local_arr, spin_dim) / double(lattice_size);
-            SpinVector M_antiferro = Eigen::Map<Eigen::VectorXd>(M_antiferro_arr, spin_dim);
-            SpinVector M_global = Eigen::Map<Eigen::VectorXd>(M_global_arr, spin_dim);
-            
-            trajectory.push_back({t, {M_antiferro, M_local, M_global}});
-        }
-        
-        // Reset pulse
-        field_drive[0] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive[1] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive_amp = 0.0;
-        
+        // Convert raw snapshots to the magnetisation trajectory
+        PumpProbeTrajectory trajectory = trajectory_from_states(raw_trajectory);
+        clear_pulse();
         return trajectory;
     }
     
@@ -5934,7 +4614,7 @@ private:
                    const vector<SpinVector>& field_in_2, double t_B_2,
                    double pulse_amp, double pulse_width, double pulse_freq,
                    double T_start, double T_end, double step_size,
-                   string method = "dopri5") {
+                   string method = "dopri5", double abs_tol = 1e-8, double rel_tol = 1e-8) {
         
         // Set up two-pulse configuration
         set_pulse(field_in_1, t_B_1, field_in_2, t_B_2, 
@@ -5946,42 +4626,19 @@ private:
         
         // Transfer initial state to GPU
         ODEState h_state = spins_to_state(spins);
-        gpu::set_gpu_spins(gpu_handle_, h_state);
+        gpu::set_gpu_spins(gpu_handle_.get(), h_state);
         
         // Integrate on GPU
         std::vector<std::pair<double, std::vector<double>>> raw_trajectory;
-        gpu::integrate_gpu(gpu_handle_, T_start, T_end, step_size, 
-                          1, raw_trajectory, method);
+        gpu::integrate_gpu(gpu_handle_.get(), T_start, T_end, step_size,
+                          1, raw_trajectory, method, abs_tol, rel_tol);
         
-        // Convert raw trajectory to magnetization trajectory
-        vector<pair<double, array<SpinVector, 3>>> trajectory;
-        trajectory.reserve(raw_trajectory.size());
-        
-        for (const auto& [t, state_vec] : raw_trajectory) {
-            double M_local_arr[8] = {0};
-            double M_antiferro_arr[8] = {0};
-            double M_global_arr[8] = {0};
-            
-            compute_magnetizations_from_flat(state_vec.data(), 
-                lattice_size, spin_dim, M_local_arr, M_antiferro_arr);
-            compute_magnetization_global_from_flat(state_vec.data(), M_global_arr);
-            compute_magnetization_staggered_from_flat(state_vec.data(), M_antiferro_arr);
-            
-            SpinVector M_local = Eigen::Map<Eigen::VectorXd>(M_local_arr, spin_dim) / double(lattice_size);
-            SpinVector M_antiferro = Eigen::Map<Eigen::VectorXd>(M_antiferro_arr, spin_dim);
-            SpinVector M_global = Eigen::Map<Eigen::VectorXd>(M_global_arr, spin_dim);
-            
-            trajectory.push_back({t, {M_antiferro, M_local, M_global}});
-        }
-        
-        // Reset pulse
-        field_drive[0] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive[1] = SpinVector::Zero(N_atoms * spin_dim);
-        field_drive_amp = 0.0;
-        
+        // Convert raw snapshots to the magnetisation trajectory
+        PumpProbeTrajectory trajectory = trajectory_from_states(raw_trajectory);
+        clear_pulse();
         return trajectory;
     }
-#endif // defined(CUDA_ENABLED) && !defined(__CUDACC__)
+#endif // CUDA_ENABLED
 
 };
 

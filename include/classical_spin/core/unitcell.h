@@ -76,11 +76,12 @@ struct MixedBilinear {
 // lambda^a_Tm.  `envelope` selects which pulse drives the modulation:
 //   0 -> SU(3) pulse envelope (the electric / THz field E(t), for H_{E chi})
 //   1 -> SU(2) pulse envelope (the magnetic field B(t),       for H_{B chi})
+//   2, 3, 4 -> the B_x, B_y, B_z(t) component of the SU(2) pulse
 struct MixedBilinearDrive {
     SpinMatrix interaction;  // N_SU2 × N_SU3 matrix (source dim × partner dim)
     size_t partner;          // Partner sublattice index (in the SU3 lattice)
     Vector3i offset;         // Cell offset from source to partner
-    int envelope;            // 0 = SU(3)/E envelope, 1 = SU(2)/B envelope
+    int envelope;            // 0 = E(t), 1 = |B(t)|, 2..4 = B_x/B_y/B_z(t)
 
     MixedBilinearDrive() : partner(SIZE_MAX), offset(Vector3i::Zero()), envelope(0) {}
 
@@ -117,6 +118,13 @@ public:
     
     vector<SpinVector> field;  // External field per atom
     vector<SpinMatrix> onsite_interaction;  // On-site interactions per atom
+
+    // Coefficient c of the spin Poisson bracket, dS_a/dt = c f_abc (dE/dS_b) S_c:
+    // 1 for SU(2) spins S = <S_op> ([S_a, S_b] = i eps_abc S_c), 2 for SU(3)
+    // Gell-Mann expectations n = <lambda> ([lambda_a, lambda_b] = 2i f_abc lambda_c).
+    // Part of the model definition because it fixes how the couplings of the
+    // unit cell act in the dynamics (see core/su3_coherent_state.h).
+    double poisson_bracket = 1.0;
     
     multimap<int, Bilinear> bilinear_interaction;
     multimap<int, Trilinear> trilinear_interaction;
@@ -140,6 +148,7 @@ public:
         onsite_interaction.resize(N_atoms, SpinMatrix::Zero(N, N));
         sublattice_frames.resize(N_atoms, SpinMatrix::Identity(N, N));
         afm_sublattice_signs.resize(N_atoms, 1.0);
+        poisson_bracket = (N == 8) ? 2.0 : 1.0;
     }
     
     UnitCell(size_t spin_dim, size_t num_atoms)
@@ -150,6 +159,7 @@ public:
         onsite_interaction.resize(N_atoms, SpinMatrix::Zero(N, N));
         sublattice_frames.resize(N_atoms, SpinMatrix::Identity(N, N));
         afm_sublattice_signs.resize(N_atoms, 1.0);
+        poisson_bracket = (N == 8) ? 2.0 : 1.0;
     }
     
     // Setters
@@ -165,7 +175,7 @@ public:
     
     void set_field(const SpinVector& f, size_t index) {
         if (index >= N_atoms) throw out_of_range("Atom index out of range");
-        if (f.size() != N) throw invalid_argument("Field dimension mismatch");
+        if (size_t(f.size()) != N) throw invalid_argument("Field dimension mismatch");
         require_finite(f, "field of atom " + std::to_string(index));
         field[index] = f;
     }
@@ -183,7 +193,7 @@ public:
     void set_bilinear_interaction(const SpinMatrix& J, size_t source, 
                                   size_t partner, const Vector3i& offset,
                                   int bond_type) {
-        if (J.rows() != N || J.cols() != N) {
+        if (size_t(J.rows()) != N || size_t(J.cols()) != N) {
             throw invalid_argument("Bilinear matrix dimension mismatch");
         }
         check_atom(source, "bilinear source");
@@ -199,7 +209,7 @@ public:
             throw invalid_argument("Trilinear tensor dimension mismatch");
         }
         for (const auto& slice : K) {
-            if (slice.rows() != N || slice.cols() != N)
+            if (size_t(slice.rows()) != N || size_t(slice.cols()) != N)
                 throw invalid_argument("Trilinear tensor slice dimension mismatch (each slice must be N x N)");
             require_finite(slice, "trilinear coupling on atom " + std::to_string(source));
         }
@@ -217,7 +227,7 @@ public:
      */
     void set_onsite_interaction(const SpinMatrix& A, size_t index) {
         if (index >= N_atoms) throw out_of_range("Atom index out of range");
-        if (A.rows() != N || A.cols() != N) {
+        if (size_t(A.rows()) != N || size_t(A.cols()) != N) {
             throw invalid_argument("Onsite matrix dimension mismatch");
         }
         require_finite(A, "on-site matrix of atom " + std::to_string(index));
@@ -226,7 +236,7 @@ public:
     
     void set_sublattice_frame(const SpinMatrix& frame, size_t index) {
         if (index >= N_atoms) throw out_of_range("Atom index out of range");
-        if (frame.rows() != N || frame.cols() != N) {
+        if (size_t(frame.rows()) != N || size_t(frame.cols()) != N) {
             throw invalid_argument("Frame matrix dimension mismatch");
         }
         sublattice_frames[index] = frame;
@@ -489,11 +499,8 @@ public:
                                   size_t partner, const Vector3i& offset,
                                   int envelope) {
         check_mixed_bond(J, source, partner, "mixed bilinear drive");
-        // Tags as read by MixedLattice's drive tables (env_lut in
-        // mixed_lattice_md.cpp): 0 = SU(3)/E, 1 = SU(2)/|B|, 2/3/4 = B_x/B_y/B_z.
         if (envelope < 0 || envelope > 4)
-            throw invalid_argument("mixed bilinear drive: envelope must be 0 (SU(3)/E), 1 (SU(2)/B) "
-                                   "or 2/3/4 (B_x/B_y/B_z)");
+            throw invalid_argument("mixed bilinear drive: envelope must be 0 (E), 1 (|B|) or 2..4 (B_x, B_y, B_z)");
         bilinear_drive_SU2_SU3.insert(make_pair(source,
             MixedBilinearDrive(J, partner, offset, envelope)));
     }

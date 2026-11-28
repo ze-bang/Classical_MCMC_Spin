@@ -3,8 +3,10 @@
 
 #include <string>
 #include <array>
+#include <cstdint>
 #include <vector>
 #include <map>
+#include <set>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -37,6 +39,7 @@ enum class SimulationType {
     PUMP_PROBE,
     TWOD_COHERENT_SPECTROSCOPY,  // 2DCS / pump-probe spectroscopy
     PARAMETER_SWEEP,             // Sweep over any Hamiltonian parameter
+    POPULATION_ANNEALING,        // Annealing of a replica population with Boltzmann resampling
     KINETIC_BARRIER_ANALYSIS,    // GNEB-based kinetic barrier evolution during phonon driving
     CUSTOM
 };
@@ -54,6 +57,19 @@ struct SpinConfig {
     
     // General simulation parameters
     int num_trials = 1;
+    // Master RNG seed. 0 = draw one from std::random_device on rank 0 (it is
+    // printed and written to the output directory so the run can be repeated).
+    uint64_t seed = 0;
+    // Local Monte Carlo update: "metropolis" (uniform proposals; Gaussian if
+    // gaussian_move = true), "gaussian" (adaptive-width Gaussian proposals)
+    // or "heat_bath" (rejection-free, SO(3) spins).
+    std::string local_update = "metropolis";
+    // State space of the SU(3) (qutrit) sites in Monte Carlo (MixedLattice and
+    // 8-component Lattice systems such as tmfeo3_tm): "cp2" (pure states,
+    // Fubini-Study measure), "sphere" (legacy S^7 of radius spin_length_su3 /
+    // spin_length); empty = cp2, or sphere under su3_legacy_convention.
+    // See docs/MIGRATION.md.
+    std::string su3_mc_manifold = "";
     string output_dir = "output";
     double initial_step_size = 0.5;
     bool use_twist_boundary = false;
@@ -78,19 +94,44 @@ struct SpinConfig {
     double md_time_start = 0.0;
     double md_time_end = 100.0;
     double md_timestep = 0.01;
-    size_t md_save_interval = 1;  // Save every N steps
-    // Available integrators:
-    //   euler       - Explicit Euler (1st order, simple, inaccurate)
-    //   rk2/midpoint- Runge-Kutta 2nd order / modified midpoint
-    //   rk4         - Classic Runge-Kutta 4th order (good balance, fixed step)
-    //   rk5/rkck54  - Cash-Karp 5(4) adaptive (good for smooth problems)
-    //   rk54/rkf54  - alias for Cash-Karp 5(4) (Boost has no fehlberg54 stepper)
-    //   dopri5      - Dormand-Prince 5(4) adaptive (default, recommended)
-    //   rk78/rkf78  - Runge-Kutta-Fehlberg 7(8) (high accuracy, expensive)
-    //   bulirsch_stoer/bs - Bulirsch-Stoer (very high accuracy, expensive)
-    //   adams_bashforth/ab - Adams-Bashforth 5-step multistep (efficient for smooth problems)
-    //   adams_moulton/am   - Adams-Bashforth-Moulton predictor-corrector (more accurate multistep)
+    size_t md_save_interval = 1;  // MD output spacing dt_save = md_save_interval * md_timestep
+    // Integrators (Lattice family; parsed once, an unknown name is an error —
+    // see dynamics/ode_method.h). MD output is always on the uniform grid
+    // md_time_start + k dt_save; pump-probe/2DCS output on md_time_start + k md_timestep.
+    //   geometric, fixed step md_timestep, |S_i| exact (recommended for long runs):
+    //   spherical_midpoint - implicit midpoint on the sphere: symplectic, no energy
+    //                        drift, any Hamiltonian, Langevin-capable
+    //   depondt            - explicit rotation Heun, 2nd order, Langevin-capable
+    //   color_split(4)     - sublattice Suzuki-Trotter splitting (2nd/4th order), exact
+    //                        energy conservation; no single-ion anisotropy, alpha = T = 0
+    //   fixed-step Runge-Kutta / multistep (step md_timestep):
+    //   euler, rk2/midpoint, rk4, adams_bashforth/ab, adams_moulton/am
+    //   error-controlled (md_timestep = initial step; md_*_tol / pump_probe_*_tol):
+    //   dopri5 (default) and bulirsch_stoer/bs use dense output;
+    //   rk5/rkck54 (= rk54/rkf54, Cash-Karp 5(4)) and rk78/rkf78 step onto each sample.
+    //   rosenbrock4 / implicit_euler were removed (dense N x N Jacobian): use spherical_midpoint.
+    // Related Hamiltonian-style keys read by the dynamics runners:
+    //   alpha_gilbert        - damping (Landau-Lifshitz form, lambda = alpha), default 0
+    //   langevin_temperature - stochastic LLG bath temperature (k_B = 1), default 0;
+    //                          needs alpha_gilbert > 0 and spherical_midpoint/depondt
     string md_integrator = "dopri5";
+    // Normalisation of the damped equation of motion (Lattice): "landau_lifshitz"
+    // (dS/dt = S x B - (alpha/s) S x (S x B), default) or "gilbert" (the same
+    // divided by 1 + alpha^2).
+    string damping_form = "landau_lifshitz";
+    // Dynamical structure factor (Lattice, simulation_mode = molecular_dynamics):
+    // dssf_samples > 0 replaces the single trajectory per trial by S^{ab}(q, w)
+    // from dssf_samples thermal states at dssf_temperature (Langevin sampling with
+    // damping dssf_alpha), each evolved by md_integrator for md_time_end -
+    // md_time_start, sampled every md_save_interval * md_timestep; output
+    // sample_<trial>/dssf.h5 (see Lattice::dynamical_structure_factor).
+    size_t dssf_samples = 0;
+    vector<vector<double>> dssf_q_points;  // (h, k, l) in units of the reciprocal lattice vectors
+    double dssf_temperature = -1.0;        // < 0: use T_end
+    double dssf_t_equilibrate = 50.0;
+    double dssf_t_decorrelate = 10.0;
+    double dssf_alpha = 0.1;
+    bool dssf_hann_window = true;
     bool use_gpu = false;
 
     // ----------------------------------------------------------------
@@ -115,8 +156,10 @@ struct SpinConfig {
     
     // Parallel tempering parameters
     size_t num_replicas = 8;
-    size_t pt_sweeps_per_exchange = 10;
-    size_t pt_exchange_frequency = 50;
+    size_t pt_sweeps_per_exchange = 10;  // deprecated alias of pt_exchange_frequency (was never read)
+    size_t pt_exchange_frequency = 50;   // MC steps between DEO exchange rounds (1-10 is usually best)
+    size_t pt_equilibration_steps = 0;   // MC steps before measuring (0 = annealing_steps)
+    size_t pt_measurement_steps = 0;     // MC steps while measuring (0 = annealing_steps)
     size_t overrelaxation_rate = 0;
     size_t probe_rate = 2000;
     vector<int> ranks_to_write = {0};
@@ -124,13 +167,25 @@ struct SpinConfig {
     bool pt_accumulate_correlations = false;  // Accumulate real-space correlations for S(q)
     size_t pt_n_bond_types = 3;               // Number of bond types for dimer correlations
     
+    // Population annealing (simulation = population_annealing; T_start / T_end
+    // bound the schedule, see mc/population_annealing.h)
+    size_t pa_population = 1000;         // replicas over all ranks
+    size_t pa_sweeps = 10;               // MC steps per replica and temperature
+    size_t pa_temperatures = 100;        // schedule points T_start..T_end (linear_beta / geometric)
+    string pa_schedule = "linear_beta";  // linear_beta | geometric | adaptive
+    double pa_target_ess = 0.9;          // adaptive: effective sample size kept by every step
+    size_t pa_max_temperatures = 100000; // adaptive: cap on the number of steps
+
     // Optimized temperature grid parameters
-    bool pt_optimize_temperatures = true;          // Use feedback-optimized temperature grid
-    string pt_temperature_optimizer = "gradient";  // "gradient" (Miyata et al. 2024) or "katzgraber" (Katzgraber+Bittner)
-    double pt_target_acceptance = 0.45;            // Target acceptance (0.45 maximizes round-trip rate, Denschlag et al. 2009)
-    size_t pt_optimization_warmup = 500;           // Warmup sweeps for temperature optimization
-    size_t pt_optimization_sweeps = 500;           // Sweeps per feedback iteration
-    size_t pt_optimization_iterations = 20;        // Number of feedback iterations
+    bool pt_optimize_temperatures = true;          // Tune the ladder before the production run
+    string pt_temperature_optimizer = "nrpt";      // "nrpt" (equal rejection, Syed et al. JRSS-B 2022) or
+                                                   // "katzgraber" (label-flow feedback, J. Stat. Mech. P03018);
+                                                   // "gradient" (removed) maps to nrpt with a warning
+    double pt_target_acceptance = 0.45;            // Unused by the tuners (mean acceptance is fixed by R and the range)
+    size_t pt_optimization_warmup = 500;           // Warm-up MC steps before tuning
+    size_t pt_optimization_sweeps = 500;           // MC steps of the first tuning round (doubles per round, up to 16x)
+    size_t pt_optimization_iterations = 20;        // Maximum number of tuning rounds
+    double pt_optimization_tolerance = 0.05;       // Stop when no temperature moves more than this x its spacing
     
     // Pump-probe parameters (SU2 / default)
     string pump_table_file = "";  // Optional two-column pulse table for mixed 2DCS
@@ -184,12 +239,14 @@ struct SpinConfig {
                                         //     Disabled automatically if the ground
                                         //     state is not stationary (max ‖dS/dt‖_∞
                                         //     > stationarity_tol).
-    double stationarity_tol = 1e-6;     // W1 guard: treat the loaded configuration
-                                        //     as a true equilibrium if every site
-                                        //     has |dS/dt| below this threshold.
+    double stationarity_tol = 1e-6;     // W1 guard: treat the configuration as an
+                                        //     equilibrium below this residual (Lattice:
+                                        //     relative torque max|S x H| / max(|S||H|);
+                                        //     MixedLattice/PhononLattice: max |dS/dt|).
     bool pulse_window_chunking = true;  // W3: split each integration around the
-                                        //     pulse window so the controlled stepper
-                                        //     can grow its dt in free regions.
+                                        //     pulse window (MixedLattice/PhononLattice;
+                                        //     ignored by Lattice, which integrates each
+                                        //     trajectory once on the exact time grid).
     int pump_probe_omp_threads = 0;     // W2: outer OpenMP threads for the τ loop
                                         //     in the non-MPI / single-rank entry
                                         //     point. 0 = use all available threads.
@@ -273,13 +330,69 @@ struct SpinConfig {
     
     // MPI parameters
     bool use_mpi = true;
-    
-    // Parse configuration from file
-    static SpinConfig from_file(const string& filename);
-    
-    // Write configuration to file
+
+    // Escape hatch for keys this version does not know (e.g. read by an external
+    // tool): store them as Hamiltonian parameters with a warning instead of
+    // rejecting the file. Off by default, so a typo is an error.
+    bool allow_unknown_keys = false;
+
+    // ----------------------------------------------------------------
+    // Key/value interface. Every key a config file may contain is either
+    //   - a typed key (a field above, possibly under an alias such as
+    //     `dt` for md_timestep), or
+    //   - a registered Hamiltonian parameter: a key read through get_param /
+    //     has_param by a unit-cell builder, a model factory or a runner
+    //     (see is_hamiltonian_key; the registry lives in spin_config.cpp and
+    //     tests/test_config.cpp checks it against the sources).
+    // ----------------------------------------------------------------
+
+    /**
+     * Parse a configuration file (`key = value` or `key: value` lines, `#`
+     * comments). Every line goes through set(). Unknown keys are an error
+     * naming file, line and the nearest known key, unless allow_unknown_keys
+     * is set. Throws std::runtime_error. `verbose` prints warnings
+     * (deprecated keys, duplicates); MPI callers pass rank == 0.
+     */
+    static SpinConfig from_file(const string& filename, bool verbose = true);
+
+    /// Same as from_file for configuration text; `source` names it in messages.
+    static SpinConfig from_string(const string& text, const string& source = "<string>",
+                                  bool verbose = true);
+
+    /**
+     * Set one key from its text value: the single entry point shared by the
+     * file parser and parameter sweeps. Returns false, changing nothing, when
+     * `key` is neither a typed key nor a registered Hamiltonian parameter.
+     * Throws std::invalid_argument naming the key for a malformed value
+     * (integers accept "1e5" or "100000.0" only when integral and in range;
+     * booleans are true/false/yes/no/on/off/1/0).
+     */
+    bool set(const string& key, const string& value);
+
+    /// set() with a numeric value printed losslessly (%.17g); throws
+    /// std::invalid_argument for an unknown key (with a suggestion).
+    void set_value(const string& key, double value);
+
+    /// Canonical text of a typed key or Hamiltonian parameter, as written by
+    /// to_file (accepted by set). Throws std::invalid_argument if unknown/unset.
+    string get(const string& key) const;
+
+    /// Canonical names of every typed key, in to_file order.
+    static vector<string> typed_keys();
+    /// Typed key or alias.
+    static bool is_typed_key(const string& key);
+    /// Registered Hamiltonian / model parameter (literal name or a key family
+    /// such as mode<i>_omega, Kminus<orbit>_<lambda><axis>).
+    static bool is_hamiltonian_key(const string& key);
+    static bool is_known_key(const string& key) { return is_typed_key(key) || is_hamiltonian_key(key); }
+    /// Nearest known key by edit distance, or "" if nothing is close.
+    static string suggest_key(const string& key);
+
+    /// Write every typed key and Hamiltonian parameter at full precision;
+    /// from_file(to_file(c)) reproduces c.
     void to_file(const string& filename) const;
-    
+    void write(std::ostream& out) const;
+
     // Get specific Hamiltonian parameters with defaults
     double get_param(const string& key, double default_val = 0.0) const {
         auto it = hamiltonian_params.find(key);
@@ -289,18 +402,50 @@ struct SpinConfig {
     bool has_param(const string& key) const {
         return hamiltonian_params.find(key) != hamiltonian_params.end();
     }
-    
-    // Set Hamiltonian parameter
+
+    // Keys given explicitly (canonical names, typed fields included), so a caller can
+    // tell "absent, use the model default" from "set to the generic SpinConfig default".
+    std::set<string> explicit_keys;
+    bool was_set(const string& key) const {
+        return explicit_keys.count(key) > 0 || has_param(key);
+    }
+
+    // Set Hamiltonian parameter (programmatic use; no registry check)
     void set_param(const string& key, double value) {
         hamiltonian_params[key] = value;
     }
-    
-    // Validate configuration
+
+    /// One axis of a parameter sweep: the key and its grid.
+    struct SweepAxis {
+        string name;
+        vector<double> values;
+    };
+    /// Validated sweep axes (sweep_parameters with their grids, see sweep_grid);
+    /// throws std::invalid_argument if the sweep keys are inconsistent.
+    vector<SweepAxis> sweep_axes() const;
+
+    /// Every problem that would make a run fail, hang or silently misbehave
+    /// (empty = valid). Pure: no output, identical on every MPI rank.
+    vector<string> validation_errors() const;
+
+    // Validate configuration (prints validation_errors() to stderr)
     bool validate() const;
-    
+
     // Print configuration
     void print() const;
 };
+
+/// Simulation types implemented for a system (the driver's dispatch table).
+bool simulation_supported(SystemType system, SimulationType simulation);
+
+/**
+ * Grid of a parameter sweep built by index: n = llround((end - start) / step) + 1
+ * points start + k * step, so the endpoint is kept and no round-off accumulates
+ * (repeated addition dropped 2.0 from 0 -> 2 step 0.1). Throws
+ * std::invalid_argument for a non-finite value, step == 0, a step pointing away
+ * from `end`, or a range that is not a whole number of steps (to 1e-6 steps).
+ */
+vector<double> sweep_grid(double start, double end, double step, const string& name = "sweep");
 
 // Utility functions for parsing
 inline string trim(const string& str) {
@@ -353,6 +498,7 @@ inline SimulationType parse_simulation(const string& str) {
     if (s == "pump_probe" || s == "PUMP_PROBE" || s == "pump-probe") return SimulationType::PUMP_PROBE;
     if (s == "2dcs" || s == "2DCS" || s == "spectroscopy" || s == "pump_probe_spectroscopy") return SimulationType::TWOD_COHERENT_SPECTROSCOPY;
     if (s == "parameter_sweep" || s == "PARAMETER_SWEEP" || s == "sweep") return SimulationType::PARAMETER_SWEEP;
+    if (s == "population_annealing" || s == "PA" || s == "pa") return SimulationType::POPULATION_ANNEALING;
     if (s == "kinetic_barrier" || s == "KINETIC_BARRIER" || s == "gneb" || s == "GNEB" || s == "barrier_analysis") return SimulationType::KINETIC_BARRIER_ANALYSIS;
     if (s == "custom" || s == "CUSTOM") return SimulationType::CUSTOM;
     throw runtime_error("Unknown simulation type: " + str);
