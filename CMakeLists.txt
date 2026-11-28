@@ -743,8 +743,12 @@ if(BUILD_TESTING)
             add_test(NAME mpi_phonon_drivers_np${np}
                      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np} --oversubscribe
                              --allow-run-as-root $<TARGET_FILE:test_phonon_mpi>)
+            # Both rank counts write and compare the same fixed output folders
+            # (phonon_mpi_2dcs_par/_ser); the lock keeps `ctest -j` from running
+            # them at the same time.
             set_tests_properties(mpi_phonon_drivers_np${np} PROPERTIES TIMEOUT 180 LABELS mpi
                                  ENVIRONMENT "OMP_NUM_THREADS=1"
+                                 RESOURCE_LOCK phonon_mpi_2dcs_dirs
                                  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
         endforeach()
         add_test(NAME mpi_ncto_2dcs
