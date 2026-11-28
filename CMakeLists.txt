@@ -595,6 +595,7 @@ add_optimized_executable(test_mixed_gpu_cpu_equivalence src/apps/test_mixed_gpu_
 # neighbour pyrochlore spin-ice ground state.
 set(CLASSICAL_SPIN_GEOMETRY_TESTS
     test_unitcell_geometry
+    test_pyrochlore_spin_ice
 )
 foreach(t IN LISTS CLASSICAL_SPIN_GEOMETRY_TESTS)
     add_optimized_executable(${t} tests/${t}.cpp)
