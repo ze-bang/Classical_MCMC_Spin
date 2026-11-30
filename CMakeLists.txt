@@ -867,8 +867,9 @@ message(STATUS "===========================================================")
 # time limits are four times longer (instrumented code runs 3-10x slower).
 # Allocation stacks are taken with the slow (unwind-table) unwinder: the
 # frame-pointer walk stops at the first system-library frame built without
-# frame pointers, so a leak inside Open MPI's start-up (a strdup of the host
-# name) showed only `strdup` plus garbage and no module the suppressions name.
+# frame pointers, so a 21-byte strdup leak in the MPI tests (from a system
+# library, never project code, which calls no strdup) showed only `strdup` plus
+# garbage frames, and no suppression could match it.
 if(CLASSICAL_SPIN_SANITIZE AND BUILD_TESTING)
     get_property(_classical_spin_tests DIRECTORY PROPERTY TESTS)
     foreach(_t IN LISTS _classical_spin_tests)
