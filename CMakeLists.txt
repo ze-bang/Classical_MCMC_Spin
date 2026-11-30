@@ -865,11 +865,16 @@ message(STATUS "===========================================================")
 # allocations Open MPI keeps until exit (tests/sanitizers/lsan.supp lists only
 # third-party modules, so leaks in project code still fail the test), and the
 # time limits are four times longer (instrumented code runs 3-10x slower).
+# Allocation stacks are taken with the slow (unwind-table) unwinder: the
+# frame-pointer walk stops at the first system-library frame built without
+# frame pointers, so a leak inside Open MPI's start-up (a strdup of the host
+# name) showed only `strdup` plus garbage and no module the suppressions name.
 if(CLASSICAL_SPIN_SANITIZE AND BUILD_TESTING)
     get_property(_classical_spin_tests DIRECTORY PROPERTY TESTS)
     foreach(_t IN LISTS _classical_spin_tests)
         set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT
-            "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/lsan.supp:print_suppressions=0")
+            "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/sanitizers/lsan.supp:print_suppressions=0"
+            "ASAN_OPTIONS=fast_unwind_on_malloc=0:malloc_context_size=16")
         get_property(_timeout TEST ${_t} PROPERTY TIMEOUT)
         if(_timeout)
             math(EXPR _timeout "${_timeout} * 4")
