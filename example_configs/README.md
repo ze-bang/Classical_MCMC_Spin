@@ -15,6 +15,14 @@ example_configs/
 
 ## System Coverage
 
+### spin_model (any model from a model file)
+- `spin_model/tetrahedron.json`: a hand-written `spin_model/1` file (explicit form): four spins S = 1 with
+  Heisenberg, Dzyaloshinskii–Moriya, field and single-ion terms.
+- `spin_model/pt_tetrahedron.param` (parallel tempering) and `spin_model/md_tetrahedron.param` (annealing, then
+  Landau–Lifshitz dynamics); run them from that directory.
+- Any lattice: write the model in the lattice form and expand it with the reference reader `spin_model`
+  (`docs/SPIN_MODEL.md`).
+
 ### BCAO (Ba₃CoSb₂O₉ Honeycomb Lattice)
 
 The unified simulation covers all BCAO functionality from legacy run_scripts:

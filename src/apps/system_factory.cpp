@@ -16,6 +16,7 @@
 #include "spin_solver_runners.h"
 
 #include "classical_spin/core/spin_config.h"
+#include "classical_spin/core/spin_model_file.h"
 #include "classical_spin/core/unitcell.h"
 #include "classical_spin/core/unitcell_builders.h"
 #include "classical_spin/lattice/lattice.h"
@@ -52,6 +53,9 @@ UnitCell make_unit_cell(const SpinConfig& config) {
         case SystemType::TRIANGULAR_ANISOTROPIC: return build_triangular_anisotropic(config);
         case SystemType::TMFEO3_FE: return build_tmfeo3_fe(config);
         case SystemType::TMFEO3_TM: return build_tmfeo3_tm(config);
+        case SystemType::SPIN_MODEL:
+            throw invalid_argument("make_unit_cell: system 'spin_model' is built by make_lattice (it also sets the "
+                                   "spin length and the energy constant)");
         default:
             throw invalid_argument("make_unit_cell: system '" + system_type_to_string(config.system) +
                                    "' is not a Lattice-family system");
@@ -72,9 +76,41 @@ SpinVector ferromagnetic_direction(const SpinConfig& config, size_t dim, const c
 
 }  // namespace
 
+namespace {
+
+bool is_dynamics_mode(SimulationType s) {
+    return s == SimulationType::MOLECULAR_DYNAMICS || s == SimulationType::PUMP_PROBE ||
+           s == SimulationType::TWOD_COHERENT_SPECTROSCOPY;
+}
+
+/// system = spin_model: the classical limit of the model file as one cell
+/// holding every site (docs/SPIN_MODEL.md).
+std::unique_ptr<Lattice> make_spin_model_lattice(const SpinConfig& config) {
+    namespace sm = classical_spin::spin_model;
+    const sm::Model model = sm::read_model_file(config.model_file);
+    const sm::ClassicalModel cm = sm::classical_limit(model, sm::parse_length_convention(config.model_spin_length));
+    const SimulationType run =
+        (config.simulation == SimulationType::PARAMETER_SWEEP) ? config.sweep_base_simulation : config.simulation;
+    if (!cm.uniform_length && is_dynamics_mode(run))
+        throw invalid_argument(config.model_file + ": the sites have different spin lengths S; " +
+                               config.get(config.simulation == SimulationType::PARAMETER_SWEEP
+                                              ? "sweep_base_simulation" : "simulation_mode") +
+                               " integrates one spin length for every site, so it is refused for this model "
+                               "(Monte Carlo modes take it: the lengths are folded into the couplings)");
+    cout << sm::describe(model, cm) << endl;
+    auto lattice = std::make_unique<Lattice>(sm::make_unit_cell(model, cm), 1, 1, 1, cm.engine_spin_length);
+    lattice->energy_offset = cm.constant;
+    return lattice;
+}
+
+}  // namespace
+
 std::unique_ptr<Lattice> make_lattice(const SpinConfig& config) {
-    auto lattice = std::make_unique<Lattice>(make_unit_cell(config), config.lattice_size[0], config.lattice_size[1],
-                                             config.lattice_size[2], config.spin_length);
+    auto lattice = (config.system == SystemType::SPIN_MODEL)
+                       ? make_spin_model_lattice(config)
+                       : std::make_unique<Lattice>(make_unit_cell(config), config.lattice_size[0],
+                                                   config.lattice_size[1], config.lattice_size[2],
+                                                   config.spin_length);
     lattice->lattice_type = system_type_to_string(config.system);
     lattice->local_update = Lattice::parse_local_update(config.local_update);
     if (lattice->spin_dim == 8) lattice->set_su3_mc_manifold(config.su3_mc_manifold);   // CP^2 or legacy S^7
@@ -175,6 +211,18 @@ void write_run_info(const SpinConfig& config, const std::string& path, int mpi_s
         << "# compiler:     " << CLASSICAL_SPIN_CXX_COMPILER << "\n"
         << "# build_type:   " << CLASSICAL_SPIN_BUILD_TYPE << "\n"
         << "# cxx_flags:    " << CLASSICAL_SPIN_CXX_FLAGS << "\n";
+    if (config.system == SystemType::SPIN_MODEL) {
+        // The model hash identifies the Hamiltonian across codes (spin_model docs/spec.md §4).
+        namespace sm = classical_spin::spin_model;
+        const sm::Model model = sm::read_model_file(config.model_file);
+        out << "# model_file:   " << config.model_file << "\n"
+            << "# model_name:   " << model.name << "\n"
+            << "# model_hash:   " << sm::model_hash(model) << "\n"
+            << "# model_sites:  " << model.N << "\n"
+            << "# energy_unit:  " << model.energy_unit << "\n"
+            << "# spin length:  " << config.model_spin_length
+            << (config.model_spin_length == "S" ? " (|S_i| = S_i)" : " (|S_i| = sqrt(S_i(S_i+1)))") << "\n";
+    }
     config.write(out);
     out.close();
     if (!out) throw runtime_error("writing " + path + " failed");

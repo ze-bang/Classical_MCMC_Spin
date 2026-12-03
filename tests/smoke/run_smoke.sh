@@ -400,6 +400,129 @@ T_end = 0.05
 cooling_rate = 0.7
 annealing_steps = 20"
 
+# --- system = spin_model: any spin model from a spin_model/1 file (docs/SPIN_MODEL.md).
+# Every Lattice mode runs on file-defined models: three-spin terms (chirality),
+# local frames, single-ion terms; unsupported terms are refused with the reason.
+SMDATA="$(cd "$(dirname "${BASH_SOURCE[0]}")/../data/spin_model" && pwd)"
+SM_CHI="system = spin_model
+model_file = $SMDATA/examples/triangular_chirality.json
+seed = 3
+output_dir = out"
+run_case sm_sa 2 "sample_1/final_energy.txt" "$SM_CHI
+simulation_mode = simulated_annealing
+num_trials = 2
+T_start = 1.0
+T_end = 0.01
+cooling_rate = 0.8
+annealing_steps = 40
+overrelaxation_rate = 2
+gaussian_move = true
+T_zero = true
+n_deterministics = 200"
+check sm_sa "run_info.txt records the model hash" \
+    grep -Eq "^# model_hash: +[0-9a-f]{64}$" sm_sa/out/run_info.txt
+cp sm_sa/out/trial_summary.txt sm_sa/first_summary.txt
+(cd sm_sa && run_mpi 2 out/run_info.txt) > sm_sa/rerun_log.txt 2>&1
+check sm_sa "rerunning out/run_info.txt reproduces the trial energies bitwise" \
+    cmp -s <(energies sm_sa/first_summary.txt) <(energies sm_sa/out/trial_summary.txt)
+
+run_case sm_pt 4 "*" "$SM_CHI
+simulation_mode = parallel_tempering
+T_start = 1.0
+T_end = 0.05
+annealing_steps = 400
+overrelaxation_rate = 2
+pt_exchange_frequency = 5
+probe_rate = 10
+pt_optimize_temperatures = false
+ranks_to_write = 0
+save_observables = true"
+
+run_case sm_pa 1 "pa_best_spins.txt" "$SM_CHI
+simulation_mode = population_annealing
+T_start = 1.0
+T_end = 0.1
+pa_population = 32
+pa_sweeps = 2
+pa_temperatures = 6
+gaussian_move = true"
+
+SM_PYRO="system = spin_model
+model_file = $SMDATA/examples/pyrochlore_xxz_local.json
+model_spin_length = quantum
+seed = 5
+output_dir = out"
+run_case sm_md 1 "*" "$SM_PYRO
+simulation_mode = molecular_dynamics
+T_start = 1.0
+T_end = 0.05
+cooling_rate = 0.8
+annealing_steps = 30
+md_time_start = 0.0
+md_time_end = 4.0
+md_timestep = 0.05
+md_save_interval = 4
+md_integrator = spherical_midpoint
+alpha_gilbert = 0.0
+save_observables = true"
+
+run_case sm_pump_probe 1 "*" "$SM_PYRO
+simulation_mode = pump_probe
+T_start = 1.0
+T_end = 0.05
+cooling_rate = 0.8
+annealing_steps = 30
+T_zero = true
+n_deterministics = 100
+pump_direction = 0,0,1
+pump_amplitude = 0.1
+pump_width = 0.5
+pump_frequency = 0.5
+pump_time = 0.0
+md_time_start = -2.0
+md_time_end = 4.0
+md_timestep = 0.05
+md_integrator = dopri5"
+
+run_case sm_spin1_sa 1 "trial_summary.txt" "system = spin_model
+model_file = $SMDATA/examples/spin1_chain_d.json
+seed = 9
+output_dir = out
+simulation_mode = simulated_annealing
+T_start = 2.0
+T_end = 0.01
+cooling_rate = 0.8
+annealing_steps = 40
+T_zero = true
+n_deterministics = 200"
+
+run_case sm_mixed_sa 1 "trial_summary.txt" "system = spin_model
+model_file = $SMDATA/examples/mixed_spin_chain.json
+seed = 9
+output_dir = out
+simulation_mode = simulated_annealing
+T_start = 2.0
+T_end = 0.01
+cooling_rate = 0.8
+annealing_steps = 40
+T_zero = true
+n_deterministics = 200"
+
+expect_failure sm_refuse_ring 1 "product of 4 spins" "system = spin_model
+model_file = $SMDATA/examples/square_ring_exchange.json
+output_dir = out
+simulation_mode = simulated_annealing"
+expect_failure sm_refuse_mixed_md 1 "different spin lengths" "system = spin_model
+model_file = $SMDATA/examples/mixed_spin_chain.json
+output_dir = out
+simulation_mode = molecular_dynamics"
+expect_failure sm_refuse_lattice_size 1 "lattice_size: a spin_model file lists every site" "system = spin_model
+model_file = $SMDATA/examples/xxz_chain.json
+lattice_size = 2,2,1
+output_dir = out"
+expect_failure sm_refuse_custom 1 "custom was never implemented" "system = custom
+output_dir = out"
+
 if [ $failures -ne 0 ]; then
     echo "smoke: $failures case(s) FAILED"; exit 1
 fi

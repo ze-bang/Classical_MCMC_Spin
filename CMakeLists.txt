@@ -328,6 +328,8 @@ set(CLASSICAL_SPIN_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(CLASSICAL_SPIN_HEADERS
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/simple_linear_alg.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/spin_config.h
+    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/spin_model_file.h
+    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/io/json_lite.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/unitcell.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/unitcell_builders.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/gneb.h
@@ -354,6 +356,7 @@ set(CORE_SOURCES
     src/core/simple_linear_alg.cpp
     src/core/unitcell_builders.cpp
     src/core/spin_config.cpp
+    src/core/spin_model_file.cpp
     src/core/phonon_lattice.cpp
     src/core/phonon_config.cpp
     src/core/gneb.cpp
@@ -680,6 +683,7 @@ set(CLASSICAL_SPIN_PHYSICS_TESTS
     test_config_spin_io
     test_observables
     test_gpu_tableaux
+    test_spin_model_file
 )
 foreach(t IN LISTS CLASSICAL_SPIN_PHYSICS_TESTS)
     add_optimized_executable(${t} tests/${t}.cpp)
@@ -687,6 +691,8 @@ endforeach()
 # test_config parses every example configuration and scans the sources for
 # get_param keys (the Hamiltonian-key registry must cover them).
 target_compile_definitions(test_config PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+# test_spin_model_file reads the spin_model files and reference energies in tests/data/spin_model.
+target_compile_definitions(test_spin_model_file PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_optimized_executable(test_md_mpi_scan tests/test_md_mpi_scan.cpp)
 
 if(BUILD_TESTING)

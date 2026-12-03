@@ -296,6 +296,8 @@ vector<KeySpec> build_typed_key_table() {
     }
     add(field("spin_length", &C::spin_length));
     add(field("spin_length_su3", &C::spin_length_su3));
+    add(field("model_file", &C::model_file));
+    add(field("model_spin_length", &C::model_spin_length));
     {
         KeySpec k;
         k.name = "simulation_mode";
@@ -829,6 +831,9 @@ SpinConfig SpinConfig::from_string(const string& text, const string& source, boo
                      << " kept as a Hamiltonian parameter (allow_unknown_keys = true)" << endl;
         }
     }
+    // A spin_model file lists every site: one cell, unless lattice_size was
+    // given (validation then refuses anything but 1,1,1).
+    if (config.system == SystemType::SPIN_MODEL && !config.was_set("lattice_size")) config.lattice_size = {1, 1, 1};
     return config;
 }
 
@@ -934,7 +939,35 @@ vector<string> SpinConfig::validation_errors() const {
     if (g_factor.size() != 3) fail("g_factor needs 3 components");
 
     // System / mode combination (the driver dispatch table).
-    if (system == SystemType::CUSTOM) fail("system = custom is not implemented");
+    if (system == SystemType::CUSTOM)
+        fail("system = custom was never implemented; write the model as a spin_model/1 file and use "
+             "system = spin_model with model_file = <path> (docs/SPIN_MODEL.md)");
+    if (system == SystemType::SPIN_MODEL) {
+        // The model file is the whole Hamiltonian and lists every site: keys
+        // that would add to it or resize it are refused, never ignored.
+        if (model_file.empty()) fail("system = spin_model needs model_file = <path to a spin_model/1 JSON file>");
+        if (lattice_size != array<size_t, 3>{1, 1, 1})
+            fail("lattice_size: a spin_model file lists every site; leave lattice_size out (or set 1,1,1)");
+        if (spin_length != 1.0f)
+            fail("spin_length: with system = spin_model the file's S sets the spin length (model_spin_length = S "
+                 "or quantum)");
+        if (field_strength != 0.0) fail("field_strength: with system = spin_model write the field in the model file");
+        if (g_factor != vector<double>{1.0, 1.0, 1.0})
+            fail("g_factor: with system = spin_model write the field (g mu_B B) in the model file");
+        if (use_twist_boundary)
+            fail("use_twist_boundary: a spin_model cluster is one cell with all bonds inside it; there is no "
+                 "boundary to twist");
+        for (const auto& [key, value] : hamiltonian_params) {
+            (void)value;
+            if (key != "alpha_gilbert" && key != "langevin_temperature")
+                fail(key + " is not read with system = spin_model: the model file defines the Hamiltonian");
+        }
+    } else if (!model_file.empty()) {
+        fail("model_file is read only with system = spin_model");
+    }
+    if (model_spin_length != "S" && model_spin_length != "quantum")
+        fail("model_spin_length must be S (|S_i| = S) or quantum (|S_i| = sqrt(S(S+1))), got '" + model_spin_length +
+             "'");
     const bool sweep = (simulation == SimulationType::PARAMETER_SWEEP);
     const SimulationType run = sweep ? sweep_base_simulation : simulation;
     if (sweep && run == SimulationType::PARAMETER_SWEEP)
@@ -1097,6 +1130,8 @@ void SpinConfig::print() const {
         case SystemType::TMFEO3_TM: cout << "TmFeO3 (Tm only)"; break;
         case SystemType::NCTO: cout << "NCTO (Na2Co2TeO6) Spin-Phonon"; break;
         case SystemType::TRIANGULAR_ANISOTROPIC: cout << "Triangular (anisotropic)"; break;
+        case SystemType::SPIN_MODEL: cout << "spin_model file " << model_file << " (classical length "
+                                          << model_spin_length << ")"; break;
         case SystemType::CUSTOM: cout << "Custom"; break;
     }
     cout << "\n";

@@ -1,0 +1,13 @@
+# Any spin model from a spin_model/1 file (docs/SPIN_MODEL.md).
+# Run from this directory: mpirun -np 8 ../../build/spin_solver pt_tetrahedron.param
+system = spin_model
+model_file = tetrahedron.json
+model_spin_length = S            # |S_i| = S; "quantum" gives sqrt(S(S+1))
+simulation_mode = parallel_tempering
+T_start = 2.0
+T_end = 0.05
+annealing_steps = 20000
+pt_exchange_frequency = 10
+probe_rate = 10
+seed = 2024
+output_dir = out_pt_tetrahedron

@@ -1,0 +1,13 @@
+{
+ "format": "spin_model/1",
+ "name": "honeycomb_gamma_L6",
+ "energy_unit": "Gamma",
+ "description": "Honeycomb Gamma model (the Kitaev-Gamma model at K = 0), H = Gamma sum over gamma-bonds of (S_i^a S_j^b + S_i^b S_j^a), {a, b, gamma} = {x, y, z}, Gamma = 1, S = 1/2, 6 x 6 torus (72 sites). Primitive vectors a1 = (1, 0), a2 = (1/2, sqrt3/2); basis A at (0, 0), B at (1/2, 1/(2 sqrt3)); x, y, z bonds go from A to B in the cells (0, 0), (-1, 0), (0, -1). Classical ground-state energy E/N = -|Gamma| S^2 (Rousochatzakis and Perkins, PRL 118, 147204 (2017)).",
+ "lattice": {"vectors": [[1.0, 0.0], [0.5, 0.8660254037844386]],
+             "basis": [{"pos": [0.0, 0.0], "S": 0.5, "label": "A"}, {"pos": [0.5, 0.28867513459481287], "S": 0.5, "label": "B"}]},
+ "cluster": {"L": [6, 6], "bc": "periodic"},
+ "bonds": {"x": {"pairs": [[0, 1, [0, 0]]]}, "y": {"pairs": [[0, 1, [-1, 0]]]}, "z": {"pairs": [[0, 1, [0, -1]]]}},
+ "terms": [{"on": "x", "exchange": [[0, 0, 0], [0, 0, 1], [0, 1, 0]]},
+           {"on": "y", "exchange": [[0, 0, 1], [0, 0, 0], [1, 0, 0]]},
+           {"on": "z", "exchange": [[0, 1, 0], [1, 0, 0], [0, 0, 0]]}]
+}

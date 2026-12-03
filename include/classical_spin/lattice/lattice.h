@@ -110,7 +110,13 @@ public:
     size_t N_atoms;          // Number of atoms per unit cell
     size_t dim1, dim2, dim3; // Lattice dimensions
     size_t lattice_size;     // Total number of sites = N_atoms * dim1 * dim2 * dim3
-    float spin_length;       // Magnitude of spin vectors
+    // Magnitude of spin vectors. A double so that a model file's quantum length
+    // sqrt(S(S+1)) is held exactly; a float input (SpinConfig::spin_length) is
+    // promoted unchanged, so every existing system keeps its numbers.
+    double spin_length;
+    // Constant added to the total energy (a model file's "constant"; 0 for every
+    // built-in system). Energy differences, and so every update, ignore it.
+    double energy_offset = 0.0;
 
     // Spin configuration and positions
     SpinConfig spins;                // Current spin configuration
@@ -330,7 +336,7 @@ public:
      * @param dim3      Lattice size in third dimension
      * @param spin_l    Magnitude of spin vectors
      */
-    Lattice(const UnitCell& uc, size_t dim1, size_t dim2, size_t dim3, float spin_l = 1.0)
+    Lattice(const UnitCell& uc, size_t dim1, size_t dim2, size_t dim3, double spin_l = 1.0)
         : unit_cell(uc), 
           spin_dim(uc.N), 
           N_atoms(uc.N_atoms),
@@ -341,7 +347,7 @@ public:
     {
         if (dim1 == 0 || dim2 == 0 || dim3 == 0)
             throw std::invalid_argument("Lattice: every lattice dimension must be >= 1");
-        if (!(spin_l > 0.0f) || !std::isfinite(spin_l))
+        if (!(spin_l > 0.0) || !std::isfinite(spin_l))
             throw std::invalid_argument("Lattice: spin_length must be positive and finite");
         uc.validate();
         // 8-component spins of a Gell-Mann-bracket cell are qutrit pure states
@@ -781,6 +787,7 @@ public:
           dim3(other.dim3),
           lattice_size(other.lattice_size),
           spin_length(other.spin_length),
+          energy_offset(other.energy_offset),
           spins(other.spins),
           site_positions(other.site_positions),
           field(other.field),
@@ -875,7 +882,7 @@ public:
     /**
      * Generate random spin on n-sphere
      */
-    SpinVector gen_random_spin(float spin_l) {
+    SpinVector gen_random_spin(double spin_l) {
         SpinVector spin(spin_dim);
         gen_random_spin_into(spin.data(), spin_l);
         return spin;
@@ -888,8 +895,8 @@ public:
      * Used by the hot Metropolis loop to avoid allocating an Eigen::VectorXd
      * per proposed move.
      */
-    void gen_random_spin_into(double* out, float spin_l) const {
-        random_point_on_sphere(out, spin_dim, double(spin_l));
+    void gen_random_spin_into(double* out, double spin_l) const {
+        random_point_on_sphere(out, spin_dim, spin_l);
     }
 
     /// Uniformly random local state: uniform on the sphere |S| = spin_length,
@@ -1287,7 +1294,7 @@ public:
 
     /**
      * Total energy of a configuration accessed through `spin_of`:
-     * Zeeman + on-site per site, each bilinear bond once (partner > i),
+     * energy_offset + Zeeman + on-site per site, each bilinear bond once (partner > i),
      * each trilinear triple once (both partners > i). Self-bonds never
      * reach the bond tables (they are folded into the on-site term at
      * construction), so the partner > i rule is exact.
@@ -1295,7 +1302,7 @@ public:
     template<typename SpinOf>
     double total_energy_impl(const SpinOf& spin_of) const {
         const size_t D = spin_dim;
-        double E = 0.0;
+        double E = energy_offset;
         for (size_t i = 0; i < lattice_size; ++i) {
             const double* S_i = spin_of(i);
             const double* B = field[i].data();

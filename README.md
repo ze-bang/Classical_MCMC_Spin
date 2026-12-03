@@ -32,10 +32,13 @@ precession and spin waves); see [Testing](#testing).
 | Spectroscopy | pump-probe and 2DCS delay scans on exact time grids (OpenMP / MPI dynamic scheduling), dynamical structure factor S(q, ω) from thermal samples |
 | SU(3) | Gell-Mann coherent states, E = ⟨ψ|H|ψ⟩, Lie–Poisson dynamics (Zhang & Batista 2021); Monte Carlo on CP² with the Fubini–Study measure (uniform, small-move, exact heat-bath and phase-randomising overrelaxation moves) |
 
-**Models**: honeycomb (Kitaev–Γ–Γ′, BCAO), pyrochlore (XXZ, non-Kramers with
-J2/J3), triangular (anisotropic), TmFeO3 (Fe SU(2) + Tm SU(3) with mixed
-couplings), NCTO (honeycomb spins + zone-centre phonons), and any unit cell
-built with `UnitCell`.
+**Models**: any spin Hamiltonian written as a `spin_model/1` model file
+(`system = spin_model`: any lattice or cluster, any S per site, fields,
+single-ion terms, any 3 × 3 exchange, three-spin terms, local frames; see
+[`docs/SPIN_MODEL.md`](docs/SPIN_MODEL.md)); built in: honeycomb (Kitaev–Γ–Γ′,
+BCAO), pyrochlore (XXZ, non-Kramers with J2/J3), triangular (anisotropic),
+TmFeO3 (Fe SU(2) + Tm SU(3) with mixed couplings), NCTO (honeycomb spins +
+zone-centre phonons), and any unit cell built with `UnitCell`.
 
 ## Building
 
@@ -100,7 +103,9 @@ output_dir = out_pa
 | `pump_probe`, `2dcs` | `pump_*`, `probe_*`, `tau_start`, `tau_end`, `tau_step` | `pump_probe_spectroscopy.h5` |
 | `parameter_sweep` | `sweep_parameters`, `sweep_starts`, `sweep_ends`, `sweep_steps`, `sweep_base_simulation` | one directory per point |
 
-More examples: [`example_configs/`](example_configs/README.md).
+More examples: [`example_configs/`](example_configs/README.md). Any model from
+a model file: `system = spin_model` with `model_file = model.json`
+([`docs/SPIN_MODEL.md`](docs/SPIN_MODEL.md)).
 
 **Reproducibility.** One `seed` determines every random number of a run (it
 is written to `output_dir/seed.txt` when drawn at random); there is no
@@ -123,6 +128,7 @@ end-to-end runs of every simulation mode.
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — layers, physical conventions, engines, extension points.
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — every behaviour change, with the switch that restores the old behaviour where one exists.
+- [`docs/SPIN_MODEL.md`](docs/SPIN_MODEL.md) — any spin model from a `spin_model/1` file: classical limit, supported terms and refusals, provenance.
 
 ## License
 

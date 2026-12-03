@@ -1,0 +1,13 @@
+# Landau-Lifshitz dynamics of a model-file Hamiltonian after annealing (docs/SPIN_MODEL.md).
+# Run from this directory: ../../build/spin_solver md_tetrahedron.param
+system = spin_model
+model_file = tetrahedron.json
+simulation_mode = molecular_dynamics
+T_start = 1.0
+T_end = 0.01
+annealing_steps = 200
+md_time_end = 50.0
+md_timestep = 0.02
+md_integrator = spherical_midpoint
+seed = 7
+output_dir = out_md_tetrahedron

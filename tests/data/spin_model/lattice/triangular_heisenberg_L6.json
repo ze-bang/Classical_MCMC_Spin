@@ -1,0 +1,10 @@
+{
+ "format": "spin_model/1",
+ "name": "triangular_heisenberg_L6",
+ "energy_unit": "J",
+ "description": "Triangular-lattice Heisenberg antiferromagnet, H = J sum_<ij> S_i . S_j over nearest neighbours, J = 1, S = 1/2, 6 x 6 torus (36 sites). Primitive vectors a1 = (1, 0), a2 = (1/2, sqrt3/2). Classical ground state: the 120-degree state, energy per bond -J S^2 / 2.",
+ "lattice": {"vectors": [[1.0, 0.0], [0.5, 0.8660254037844386]], "basis": [{"pos": [0.0, 0.0], "S": 0.5}]},
+ "cluster": {"L": [6, 6], "bc": "periodic"},
+ "bonds": {"nn": {"shell": 1}},
+ "terms": [{"on": "nn", "exchange": 1.0}]
+}

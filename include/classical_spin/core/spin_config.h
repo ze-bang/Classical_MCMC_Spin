@@ -28,7 +28,8 @@ enum class SystemType {
     TMFEO3_TM,                // TmFeO3 Tm-only (SU3 only, no Fe)
     NCTO,                     // NCTO spin-phonon coupled honeycomb
     TRIANGULAR_ANISOTROPIC,   // NMAO triangular: Jzz, Jpm, Jpmpm, Jzpm (YbMgGaO4-type)
-    CUSTOM                    // Custom from JSON
+    SPIN_MODEL,               // Any spin model from a spin_model/1 file (model_file), in its classical limit
+    CUSTOM                    // Never implemented: rejected, use SPIN_MODEL (docs/SPIN_MODEL.md)
 };
 
 // Enum for simulation methods
@@ -48,8 +49,13 @@ enum class SimulationType {
 struct SpinConfig {
     // System specification
     SystemType system = SystemType::HONEYCOMB_BCAO;
-    array<size_t, 3> lattice_size = {24, 24, 1};
+    array<size_t, 3> lattice_size = {24, 24, 1};   // system = spin_model: 1,1,1 (the file lists every site)
     float spin_length = 1.0;
+    // system = spin_model: the spin_model/1 file (explicit form, JSON) and the
+    // classical spin length, "S" (|S_i| = S_i, default) or "quantum"
+    // (|S_i| = sqrt(S_i(S_i+1))). See docs/SPIN_MODEL.md.
+    string model_file = "";
+    string model_spin_length = "S";
     float spin_length_su3 = 1.0;  // Magnitude of SU(3) spin vectors (for mixed lattice systems)
     
     // Simulation method
@@ -467,6 +473,7 @@ inline SystemType parse_system(const string& str) {
     if (s == "ncto" || s == "NCTO" || s == "Na2Co2TeO6") return SystemType::NCTO;
     if (s == "triangular_anisotropic" || s == "TRIANGULAR_ANISOTROPIC" ||
         s == "triangular" || s == "nmao") return SystemType::TRIANGULAR_ANISOTROPIC;
+    if (s == "spin_model" || s == "SPIN_MODEL") return SystemType::SPIN_MODEL;
     if (s == "custom" || s == "CUSTOM") return SystemType::CUSTOM;
     throw runtime_error("Unknown system type: " + str);
 }
@@ -485,6 +492,7 @@ inline string system_type_to_string(SystemType sys) {
         case SystemType::TMFEO3_TM: return "tmfeo3_tm";
         case SystemType::NCTO: return "ncto";
         case SystemType::TRIANGULAR_ANISOTROPIC: return "triangular_anisotropic";
+        case SystemType::SPIN_MODEL: return "spin_model";
         case SystemType::CUSTOM: return "custom";
         default: return "unknown";
     }

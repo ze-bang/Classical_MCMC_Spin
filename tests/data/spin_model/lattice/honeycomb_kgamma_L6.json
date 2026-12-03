@@ -1,0 +1,13 @@
+{
+ "format": "spin_model/1",
+ "name": "honeycomb_kgamma_L6",
+ "energy_unit": "|K|",
+ "description": "Honeycomb Kitaev-Gamma model at K = Gamma = -1 (J = Gamma' = 0, a hidden-SU(2) point of Chaloupka and Khaliullin, PRB 92, 024413 (2015)): H = sum over gamma-bonds of [K S_i^gamma S_j^gamma + Gamma (S_i^a S_j^b + S_i^b S_j^a)], S = 1/2, 6 x 6 torus (72 sites), bonds as in honeycomb_gamma_L6. Every bond matrix is minus a permutation matrix, so the ferromagnet along [111] saturates every bond: classical ground-state energy E/N = -(3/2)|K| S^2.",
+ "lattice": {"vectors": [[1.0, 0.0], [0.5, 0.8660254037844386]],
+             "basis": [{"pos": [0.0, 0.0], "S": 0.5, "label": "A"}, {"pos": [0.5, 0.28867513459481287], "S": 0.5, "label": "B"}]},
+ "cluster": {"L": [6, 6], "bc": "periodic"},
+ "bonds": {"x": {"pairs": [[0, 1, [0, 0]]]}, "y": {"pairs": [[0, 1, [-1, 0]]]}, "z": {"pairs": [[0, 1, [0, -1]]]}},
+ "terms": [{"on": "x", "exchange": [[-1, 0, 0], [0, 0, -1], [0, -1, 0]]},
+           {"on": "y", "exchange": [[0, 0, -1], [0, -1, 0], [-1, 0, 0]]},
+           {"on": "z", "exchange": [[0, -1, 0], [-1, 0, 0], [0, 0, -1]]}]
+}
