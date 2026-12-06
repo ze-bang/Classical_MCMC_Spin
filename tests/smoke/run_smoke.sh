@@ -523,6 +523,67 @@ output_dir = out"
 expect_failure sm_refuse_custom 1 "custom was never implemented" "system = custom
 output_dir = out"
 
+# --- initial_state = wigner: truncated-Wigner start (docs/WIGNER_START.md).
+# A strong [111] field polarises the Kitaev-Gamma model: a gapped seed.
+KPOL='system = honeycomb_kitaev
+lattice_size = 3,3,1
+K = -1.0
+Gamma = 0.25
+Gammap = -0.02
+J = 0.0
+field_strength = 3.0
+field_direction = 0.577,0.577,0.577
+seed = 11
+output_dir = out'
+run_case sa_polarized 1 "sample_0/spins_final.txt" "$KPOL
+simulation_mode = simulated_annealing
+T_start = 1.0
+T_end = 0.01
+cooling_rate = 0.7
+annealing_steps = 30
+T_zero = true
+n_deterministics = 200"
+run_case md_wigner 2 "wigner_start.txt" "$KPOL
+simulation_mode = molecular_dynamics
+num_trials = 3
+initial_spin_config = $WORK/sa_polarized/out/sample_0/spins_final.txt
+T_zero = true
+initial_state = wigner
+wigner_T = 0.05
+md_time_start = 0.0
+md_time_end = 2.0
+md_timestep = 0.05
+md_save_interval = 4
+md_integrator = spherical_midpoint"
+if [ -f md_wigner/out/trial_summary.txt ] && [ -f md_wigner/out/wigner_start.txt ]; then
+    seed_e=$(awk -F' = ' '/^seed_energy_per_site/ {print $2}' md_wigner/out/wigner_start.txt)
+    check md_wigner "three distinct samples, each above the seed energy $seed_e" \
+        test "$(energies md_wigner/out/trial_summary.txt | sort -u | wc -l)" -eq 3 -a \
+        "$(energies md_wigner/out/trial_summary.txt | awk -v s="$seed_e" '$1 <= s' | wc -l)" -eq 0
+    check md_wigner "no mode cut, zero-point energy reported" \
+        grep -Eq '^n_modes_cut = 0$' md_wigner/out/wigner_start.txt
+    check md_wigner "trial summary names the Wigner start" grep -q "Wigner start" md_wigner/out/trial_summary.txt
+fi
+run_case pump_probe_wigner 1 "sample_0/pump_probe_trajectory.txt" "$KPOL
+simulation_mode = pump_probe
+initial_spin_config = $WORK/sa_polarized/out/sample_0/spins_final.txt
+initial_state = wigner
+pump_direction = 0,0,1
+pump_amplitude = 0.1
+pump_width = 0.5
+pump_frequency = 3.0
+pump_time = 0.0
+md_time_start = -2.0
+md_time_end = 2.0
+md_timestep = 0.05
+md_integrator = dopri5"
+expect_failure wigner_needs_seed 1 "initial_state = wigner needs initial_spin_config" "$KPOL
+simulation_mode = molecular_dynamics
+initial_state = wigner"
+expect_failure wigner_keys_need_wigner 1 "wigner_T is read only with initial_state = wigner" "$KPOL
+simulation_mode = molecular_dynamics
+wigner_T = 0.1"
+
 if [ $failures -ne 0 ]; then
     echo "smoke: $failures case(s) FAILED"; exit 1
 fi

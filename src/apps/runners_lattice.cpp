@@ -10,6 +10,7 @@
 
 #include "classical_spin/core/spin_config.h"
 #include "classical_spin/lattice/lattice.h"
+#include "classical_spin/lattice/lattice_wigner.h"
 #include "pt_runner_common.h"
 
 #include <mpi.h>
@@ -18,6 +19,8 @@
 #include <filesystem>
 #include <iomanip>
 #include <cmath>
+#include <memory>
+#include <sstream>
 
 #include "classical_spin/gpu/device_select.h"
 
@@ -278,6 +281,109 @@ void prepare_trial_state(Lattice& lattice, const SpinConfig& config, const Latti
          << lattice.energy_density() << endl;
 }
 
+/**
+ * Truncated-Wigner start (initial_state = wigner, docs/WIGNER_START.md): the
+ * sampler about the loaded seed, relaxed first by the T = 0 quench when
+ * T_zero is set. Every rank that owns trials builds the same sampler (same
+ * seed, same options); rank 0 prints the report and writes
+ * output_dir/wigner_start.txt. Trial k is the sample of stream k of the
+ * master seed (wigner_seed, else seed), whichever rank runs it.
+ */
+struct WignerStart {
+    std::unique_ptr<classical_spin::dynamics::WignerSampler> sampler;
+    double seed_energy = 0.0;  // per site
+    uint64_t master = 0;
+    string summary;            // appended to the trial-summary title
+};
+
+WignerStart prepare_wigner_start(Lattice& lattice, const SpinConfig& config, const Lattice::SpinConfig& start,
+                                 int rank) {
+    namespace dyn = classical_spin::dynamics;
+    WignerStart ws;
+    ws.master = (config.wigner_seed != 0) ? config.wigner_seed : config.seed;
+    if (rank >= config.num_trials) return ws;  // no trials here
+    lattice.spins = start;
+    if (config.T_zero) lattice.greedy_quench();
+    ws.seed_energy = lattice.energy_density();
+    dyn::WignerOptions opt;
+    opt.temperature = config.wigner_T;
+    opt.cutoff = config.wigner_cutoff;
+    opt.spin_S = config.wigner_spin_S;
+    opt.torque_tol = config.wigner_torque_tol;
+    ws.sampler = std::make_unique<dyn::WignerSampler>(dyn::make_wigner_sampler(lattice, opt));
+    const dyn::WignerReport& r = ws.sampler->report();
+    const double N = double(r.n_sites);
+    const double S_exp = (opt.spin_S > 0.0) ? opt.spin_S : double(lattice.spin_length);
+    ostringstream s;
+    s << setprecision(10) << "Wigner start: seed E/N = " << ws.seed_energy
+      << ", harmonic zero-point energy per site = " << r.zero_point_energy / N << ", modes cut = " << r.n_modes_cut
+      << " of " << r.n_modes;
+    ws.summary = s.str();
+    if (rank == 0) {
+        cout << "Truncated-Wigner start about " << config.initial_spin_config
+             << (config.T_zero ? " (relaxed by the T = 0 quench)" : "") << ":\n"
+             << "  seed E/N = " << setprecision(12) << ws.seed_energy << ", spin length " << lattice.spin_length
+             << ", expansion spin S = " << S_exp << ", T = " << opt.temperature << "\n"
+             << "  " << r.n_modes << " modes, " << r.n_modes_cut << " cut (" << r.n_zero_modes
+             << " of zero energy), sampled mode energies " << r.eps_min << " .. " << r.eps_max << "\n"
+             << "  harmonic zero-point energy per site " << r.zero_point_energy / N
+             << ", rms deviation / S " << r.rms_deviation_over_S << " (max " << r.max_deviation_over_S
+             << "), mean alignment with the seed after rescaling " << r.mean_alignment << "\n"
+             << "  built in " << setprecision(3) << r.build_seconds << " s" << endl;
+        if (r.rms_deviation_over_S > 0.5)
+            cout << "  Warning: the deviations are not small against the spin length; the linear spin-wave "
+                    "sample is far from its range of validity"
+                 << endl;
+        const string path = config.output_dir + "/wigner_start.txt";
+        ofstream out(path);
+        if (!out) throw runtime_error("cannot write " + path);
+        out << "# Truncated-Wigner start (docs/WIGNER_START.md): linear spin-wave theory about the seed; trial k\n"
+            << "# starts from the seed plus Gaussian transverse deviations with n_B + 1/2 quanta per mode (stream k\n"
+            << "# of wigner_seed_used), each spin rescaled to the spin length. The sampled energy of each trial is\n"
+            << "# its initial energy per site in trial_summary.txt. Energies in the units of the Hamiltonian.\n"
+            << setprecision(17) << "seed_file = " << config.initial_spin_config << "\n"
+            << "seed_relaxed_by_quench = " << (config.T_zero ? "true" : "false") << "\n"
+            << "seed_energy_per_site = " << ws.seed_energy << "\n"
+            << "spin_length = " << lattice.spin_length << "\n"
+            << "expansion_spin_S = " << S_exp << "\n"
+            << "wigner_T = " << opt.temperature << "\n"
+            << "wigner_cutoff = " << opt.cutoff << "\n"
+            << "wigner_seed_used = " << ws.master << "\n"
+            << "n_sites = " << r.n_sites << "\n"
+            << "n_modes = " << r.n_modes << "\n"
+            << "n_modes_cut = " << r.n_modes_cut << "\n"
+            << "n_zero_energy_modes = " << r.n_zero_modes << "\n"
+            << "mode_energy_min_sampled = " << r.eps_min << "\n"
+            << "mode_energy_max = " << r.eps_max << "\n"
+            << "mode_energy_max_cut = " << r.eps_cut_max << "\n"
+            << "zero_point_energy_per_site = " << r.zero_point_energy / N
+            << "   # harmonic: sum over sampled modes of eps (n_B + 1/2), per site\n"
+            << "max_relative_torque = " << r.max_rel_torque << "\n"
+            << "hessian_asymmetry = " << r.hessian_asymmetry << "\n"
+            << "hessian_zero_directions = " << r.n_hessian_zero << "\n"
+            << "rms_deviation_over_S = " << r.rms_deviation_over_S << "\n"
+            << "max_deviation_over_S = " << r.max_deviation_over_S << "\n"
+            << "mean_alignment_after_rescaling = " << r.mean_alignment << "\n"
+            << "build_seconds = " << r.build_seconds << "\n";
+        out.close();
+        if (!out) throw runtime_error("writing " + path + " failed");
+    }
+    return ws;
+}
+
+/// Initial state of trial `trial`: the seed path, or a Wigner sample when ws has a sampler.
+void prepare_dynamics_start(Lattice& lattice, const SpinConfig& config, const Lattice::SpinConfig& start,
+                            const WignerStart& ws, int trial, int rank, bool polish_seed) {
+    if (!ws.sampler) {
+        prepare_trial_state(lattice, config, start, trial, rank, polish_seed);
+        return;
+    }
+    namespace dyn = classical_spin::dynamics;
+    dyn::set_lattice_spins(lattice, ws.sampler->sample(dyn::wigner_stream_seed(ws.master, uint64_t(trial))));
+    cout << "[Rank " << rank << "] trial " << trial << ": Wigner sample, E/N = " << setprecision(12)
+         << lattice.energy_density() << " (seed " << ws.seed_energy << ")" << endl;
+}
+
 /// Run fn(trial) for this rank's trials; a failing trial is reported with its
 /// rank and turns into an error at the end (main then aborts the job).
 template<class Fn>
@@ -315,6 +421,9 @@ void run_molecular_dynamics(Lattice& lattice, const SpinConfig& config, MPI_Comm
     }
     const bool gpu = select_gpu(config, rank);
     const Lattice::SpinConfig start = lattice.spins;
+    const WignerStart wigner = (config.initial_state == "wigner")
+                                   ? prepare_wigner_start(lattice, config, start, rank)
+                                   : WignerStart{};
     // Dynamical structure factor mode: S(q, w) from thermal samples instead of one trajectory.
     Lattice::DSSFSettings dssf;
     if (config.dssf_samples > 0) {
@@ -339,7 +448,7 @@ void run_molecular_dynamics(Lattice& lattice, const SpinConfig& config, MPI_Comm
     for_each_trial(config, rank, size, [&](int trial) {
         const string trial_dir = config.output_dir + "/sample_" + to_string(trial);
         filesystem::create_directories(trial_dir);
-        prepare_trial_state(lattice, config, start, trial, rank, /*polish_seed=*/false);
+        prepare_dynamics_start(lattice, config, start, wigner, trial, rank, /*polish_seed=*/false);
         lattice.save_spin_config(trial_dir + "/initial_spins.txt");
         const double e0 = lattice.energy_density();
         if (config.dssf_samples > 0) {
@@ -355,7 +464,10 @@ void run_molecular_dynamics(Lattice& lattice, const SpinConfig& config, MPI_Comm
         cout << "[Rank " << rank << "] trial " << trial << " -> " << trial_dir << "/trajectory.h5" << endl;
         results.push_back({trial, e0, trial_dir + "/trajectory.h5"});
     });
-    write_trial_summary(config, "molecular dynamics (energy = initial state)", results, comm);
+    write_trial_summary(config,
+                        "molecular dynamics (energy = initial state" +
+                            (wigner.summary.empty() ? string() : "; " + wigner.summary) + ")",
+                        results, comm);
     if (rank == 0) cout << "Molecular dynamics completed (" << config.num_trials << " trials)." << endl;
 }
 
@@ -398,11 +510,14 @@ void run_pump_probe(Lattice& lattice, const SpinConfig& config, MPI_Comm comm) {
     const Lattice::DynamicsSettings settings{config.md_integrator, config.md_timestep,
                                              config.pump_probe_abs_tol, config.pump_probe_rel_tol, 0.0};
     const Lattice::SpinConfig start = lattice.spins;
+    const WignerStart wigner = (config.initial_state == "wigner")
+                                   ? prepare_wigner_start(lattice, config, start, rank)
+                                   : WignerStart{};
     vector<TrialResult> results;
     for_each_trial(config, rank, size, [&](int trial) {
         const string trial_dir = config.output_dir + "/sample_" + to_string(trial);
         filesystem::create_directories(trial_dir);
-        prepare_trial_state(lattice, config, start, trial, rank, /*polish_seed=*/true);
+        prepare_dynamics_start(lattice, config, start, wigner, trial, rank, /*polish_seed=*/true);
         lattice.save_spin_config(trial_dir + "/initial_spins.txt");
         const double e0 = lattice.energy_density();
 
@@ -447,7 +562,10 @@ void run_pump_probe(Lattice& lattice, const SpinConfig& config, MPI_Comm comm) {
         cout << "[Rank " << rank << "] trial " << trial << " -> " << path << endl;
         results.push_back({trial, e0, path});
     });
-    write_trial_summary(config, "pump-probe (energy = initial state)", results, comm);
+    write_trial_summary(config,
+                        "pump-probe (energy = initial state" +
+                            (wigner.summary.empty() ? string() : "; " + wigner.summary) + ")",
+                        results, comm);
     if (rank == 0) cout << "Pump-probe completed (" << config.num_trials << " trials)." << endl;
 }
 

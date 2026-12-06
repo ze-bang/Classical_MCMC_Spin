@@ -339,6 +339,8 @@ set(CLASSICAL_SPIN_HEADERS
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/phonon_lattice.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/phonon_config.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/kitaev_bonds.h
+    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/lattice_wigner.h
+    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/dynamics/wigner_start.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/io/hdf5_io.h
 )
 
@@ -357,6 +359,7 @@ set(CORE_SOURCES
     src/core/unitcell_builders.cpp
     src/core/spin_config.cpp
     src/core/spin_model_file.cpp
+    src/core/wigner_start.cpp
     src/core/phonon_lattice.cpp
     src/core/phonon_config.cpp
     src/core/gneb.cpp
@@ -684,6 +687,7 @@ set(CLASSICAL_SPIN_PHYSICS_TESTS
     test_observables
     test_gpu_tableaux
     test_spin_model_file
+    test_wigner_start
 )
 foreach(t IN LISTS CLASSICAL_SPIN_PHYSICS_TESTS)
     add_optimized_executable(${t} tests/${t}.cpp)
@@ -694,6 +698,9 @@ target_compile_definitions(test_config PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAK
 # test_spin_model_file reads the spin_model files and reference energies in tests/data/spin_model.
 target_compile_definitions(test_spin_model_file PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_optimized_executable(test_md_mpi_scan tests/test_md_mpi_scan.cpp)
+# Dynamics validation of the truncated-Wigner start (docs/WIGNER_START.md): not a ctest
+# (about half an hour on 16 cores); run by hand or in a validation job.
+add_optimized_executable(validate_wigner_dynamics tests/validate_wigner_dynamics.cpp)
 
 if(BUILD_TESTING)
     foreach(t IN LISTS CLASSICAL_SPIN_PHYSICS_TESTS)

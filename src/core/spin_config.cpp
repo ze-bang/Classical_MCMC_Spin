@@ -506,6 +506,12 @@ vector<KeySpec> build_typed_key_table() {
     add(field("plaquette_j7_disorder_config", &C::plaquette_j7_disorder_config));
     add(field("use_ferromagnetic_init", &C::use_ferromagnetic_init));
     add(field("ferromagnetic_direction", &C::ferromagnetic_direction));
+    add(field("initial_state", &C::initial_state));
+    add(field("wigner_T", &C::wigner_T));
+    add(field("wigner_seed", &C::wigner_seed));
+    add(field("wigner_cutoff", &C::wigner_cutoff));
+    add(field("wigner_spin_S", &C::wigner_spin_S));
+    add(field("wigner_torque_tol", &C::wigner_torque_tol));
     add(unused(field("use_mpi", &C::use_mpi), "spin_solver always runs under MPI"));
 
     // --- GNEB / strain -------------------------------------------------------
@@ -1052,6 +1058,29 @@ vector<string> SpinConfig::validation_errors() const {
         if (!(md_timestep > 0.0)) fail("md_timestep must be > 0");
         if (md_save_interval == 0) fail("md_save_interval must be >= 1");
         if (md_time_end < md_time_start) fail("md_time_end must be >= md_time_start");
+    }
+
+    // Truncated-Wigner start (docs/WIGNER_START.md).
+    if (initial_state == "wigner") {
+        if (run != SimulationType::MOLECULAR_DYNAMICS && run != SimulationType::PUMP_PROBE)
+            fail("initial_state = wigner is implemented for simulation_mode = molecular_dynamics and pump_probe");
+        if (system == SystemType::TMFEO3 || system == SystemType::NCTO)
+            fail("initial_state = wigner is implemented for the SU(2) Lattice systems, not system = " +
+                 system_type_to_string(system));
+        if (initial_spin_config.empty())
+            fail("initial_state = wigner needs initial_spin_config: the ordered seed it samples about");
+        if (run == SimulationType::MOLECULAR_DYNAMICS && dssf_samples > 0)
+            fail("initial_state = wigner and dssf_samples > 0 exclude each other (dssf samples thermal states)");
+        if (!(wigner_T >= 0.0)) fail("wigner_T must be >= 0");
+        if (!(wigner_cutoff >= 0.0)) fail("wigner_cutoff must be >= 0");
+        if (!(wigner_spin_S >= 0.0)) fail("wigner_spin_S must be >= 0 (0: the classical spin length)");
+        if (!(wigner_torque_tol > 0.0)) fail("wigner_torque_tol must be > 0");
+    } else if (initial_state == "seed") {
+        for (const char* key : {"wigner_T", "wigner_seed", "wigner_cutoff", "wigner_spin_S", "wigner_torque_tol"})
+            if (was_set(key)) fail(string(key) + " is read only with initial_state = wigner");
+    } else {
+        fail("initial_state must be seed (the loaded or prepared configuration) or wigner (truncated-Wigner "
+             "samples about the loaded seed), got '" + initial_state + "'");
     }
     if (run == SimulationType::TWOD_COHERENT_SPECTROSCOPY) {
         // NCTO keeps its historic default scan (0 -> 100 step 5) for unset keys.

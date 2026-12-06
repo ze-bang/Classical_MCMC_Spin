@@ -333,6 +333,18 @@ struct SpinConfig {
     string plaquette_j7_disorder_config = ""; // Optional rows: plaquette_index dJ7
     bool use_ferromagnetic_init = false;
     vector<double> ferromagnetic_direction = {0, 0, 1};  // Ferromagnetic init direction (dimension inferred from lattice)
+
+    // Initial state of the dynamics modes (molecular_dynamics, pump_probe; SU(2)
+    // Lattice systems). "seed" (default): the loaded or prepared configuration.
+    // "wigner": truncated-Wigner start, each trial an independent sample of the
+    // loaded seed (initial_spin_config) plus Gaussian linear-spin-wave
+    // fluctuations with n_B + 1/2 quanta per mode (docs/WIGNER_START.md).
+    string initial_state = "seed";
+    double wigner_T = 0.0;            // temperature of n_B (k_B = 1); 0 = zero-point fluctuations only
+    uint64_t wigner_seed = 0;         // sample streams; 0 = derived from seed
+    double wigner_cutoff = 0.0;       // modes with energy <= cutoff stay at the seed; 0 = refuse zero-energy modes
+    double wigner_spin_S = 0.0;       // spin S of the expansion; 0 = the classical spin length
+    double wigner_torque_tol = 1e-4;  // accepted transverse energy gradient at the seed (relative)
     
     // MPI parameters
     bool use_mpi = true;
