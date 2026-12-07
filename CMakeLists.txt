@@ -699,7 +699,7 @@ target_compile_definitions(test_config PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAK
 target_compile_definitions(test_spin_model_file PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_optimized_executable(test_md_mpi_scan tests/test_md_mpi_scan.cpp)
 # Dynamics validation of the truncated-Wigner start (docs/WIGNER_START.md): not a ctest
-# (about half an hour on 16 cores); run by hand or in a validation job.
+# (a few minutes on 16 cores); run by hand or in a validation job.
 add_optimized_executable(validate_wigner_dynamics tests/validate_wigner_dynamics.cpp)
 
 if(BUILD_TESTING)

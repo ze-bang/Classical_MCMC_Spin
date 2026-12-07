@@ -29,6 +29,7 @@
 #include <cmath>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 using namespace std;
 
@@ -1076,8 +1077,17 @@ vector<string> SpinConfig::validation_errors() const {
         if (!(wigner_spin_S >= 0.0)) fail("wigner_spin_S must be >= 0 (0: the classical spin length)");
         if (!(wigner_torque_tol > 0.0)) fail("wigner_torque_tol must be > 0");
     } else if (initial_state == "seed") {
-        for (const char* key : {"wigner_T", "wigner_seed", "wigner_cutoff", "wigner_spin_S", "wigner_torque_tol"})
-            if (was_set(key)) fail(string(key) + " is read only with initial_state = wigner");
+        // Refuse a value the run would ignore. Judged by value, not by was_set: every run_info.txt lists the keys
+        // at their defaults, and a written configuration must read back as valid.
+        const SpinConfig d{};
+        const std::pair<const char*, bool> ignored[] = {
+            {"wigner_T", wigner_T != d.wigner_T},
+            {"wigner_seed", wigner_seed != d.wigner_seed},
+            {"wigner_cutoff", wigner_cutoff != d.wigner_cutoff},
+            {"wigner_spin_S", wigner_spin_S != d.wigner_spin_S},
+            {"wigner_torque_tol", wigner_torque_tol != d.wigner_torque_tol}};
+        for (const auto& [key, changed] : ignored)
+            if (changed) fail(string(key) + " is read only with initial_state = wigner");
     } else {
         fail("initial_state must be seed (the loaded or prepared configuration) or wigner (truncated-Wigner "
              "samples about the loaded seed), got '" + initial_state + "'");

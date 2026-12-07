@@ -11,8 +11,8 @@ Implementation: `include/classical_spin/dynamics/wigner_start.h` (the sampler, i
 class), `include/classical_spin/lattice/lattice_wigner.h` (the SU(2) `Lattice` adapter), the runners in
 `src/apps/runners_lattice.cpp`. Tests: `tests/test_wigner_start.cpp` (ctest `physics_test_wigner_start`),
 the `*_wigner*` cases of `tests/smoke/run_smoke.sh`, and the dynamics checks of
-`tests/validate_wigner_dynamics.cpp` (built as `validate_wigner_dynamics`, not run by ctest: about
-an hour on one node).
+`tests/validate_wigner_dynamics.cpp` (built as `validate_wigner_dynamics`, not run by ctest: a few
+minutes on 16 cores).
 
 ## Keys
 
@@ -27,7 +27,9 @@ an hour on one node).
 
 Requirements (checked when the configuration is read): `simulation_mode = molecular_dynamics` or
 `pump_probe`, an SU(2) `Lattice` system (not `tmfeo3`, not `ncto`), `initial_spin_config` set (the seed),
-and no `dssf_samples`. The `wigner_*` keys are refused unless `initial_state = wigner`. With `T_zero = true`
+and no `dssf_samples`. With `initial_state = seed` a `wigner_*` key set away from its default is refused
+(the run would ignore it); at its default it is accepted, so a written `run_info.txt`, which lists every key,
+reads back as a valid configuration. With `T_zero = true`
 the loaded seed is first relaxed by the T = 0 quench.
 
 ## What is sampled
@@ -106,4 +108,10 @@ depend on the length, and the run is refused if they do.
   over 1000 time units; (b) a weak modulation of the bonds along x, J_x(t) = J (1 + δ sin Ωt), at a
   frequency inside the two-magnon band of the square-lattice Heisenberg antiferromagnet makes the spin
   energy grow at the rate of quantum second-order perturbation theory (golden rule) for the same finite
-  lattice, while the same run from the bare Néel state absorbs nothing.
+  lattice, while the same run from the bare Néel state absorbs nothing. Each sample is run with +δ and −δ
+  and the two absorbed energies are averaged, which cancels the first-order work exactly and leaves the
+  second-order (pair-creation) part. TWA is exact only for the harmonic part of the dynamics, so the check is
+  made as a series in S (5/2, 5, 10, 20, 40, with L = √(S(S+1)) and `wigner_spin_S = S`): the rate must
+  agree to 10 % for S ≥ 10 and in the extrapolation S → ∞ of a fit a + b/S. At small S the classical
+  nonlinearity changes the rate by O(1/S) (the program prints the series); the quantum spin's own
+  corrections at that order differ, so a run at small S carries that uncertainty.

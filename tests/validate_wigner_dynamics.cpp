@@ -1,5 +1,5 @@
 // validate_wigner_dynamics.cpp — dynamics checks of the truncated-Wigner start
-// (docs/WIGNER_START.md). Not a ctest: about half an hour on 16 cores.
+// (docs/WIGNER_START.md). Not a ctest: a few minutes on 16 cores.
 //
 // Model: square-lattice Heisenberg antiferromagnet E = J Σ_<ij> S_i·S_j, J = 1,
 // Néel seed, Goldstone modes (k = 0, (π, π)) cut. Spin length sqrt(S(S+1))
@@ -18,11 +18,21 @@
 //    γ_k = (cos k_x + cos k_y)/2 (Bogoliubov amplitude of creating the pair
 //    k, -k), and the golden-rule rate per site
 //        Γ = 2π δ² ∫ d²k/(2π)² ω_k P_k² δ(2ω_k - Ω).
-//    The Wigner ensemble (L = 32, 320 samples, spherical_midpoint) must absorb
-//    energy at the perturbative rate to 10 % (slope of E(t) over
-//    t J S in [3, 9]); the same run from the bare Néel state absorbs nothing.
-//    Cases: S = 5/2 and S = 10 with |S| = sqrt(S(S+1)) (required), and S = 5/2
-//    with |S| = S (reported: its rescaled moment is shorter by about ½).
+//    The rate is the slope of E(t) over t J S in [3, 9], Wigner ensemble on
+//    L = 32 (320 samples, spherical_midpoint), against the same slope of the
+//    second-order E(t). Each sample runs twice, with +δ and with -δ, and the
+//    two absorbed energies are averaged: the work done at first order in δ is
+//    odd in δ and cancels exactly, the second-order (golden-rule) part is even
+//    and stays. That removes the largest per-trajectory noise; the +δ runs alone
+//    (the estimator of the first version) are reported beside it.
+//    The truncated-Wigner start is exact for quadratic dynamics, so the rate
+//    must approach the harmonic quantum one as S grows; at finite S the
+//    classical nonlinearity changes it by O(1/S) (a property of the method,
+//    which the real spin also has in another amount). Cases: S = 5/2, 5, 10,
+//    20, 40 with |S| = sqrt(S(S+1)), wigner_spin_S = S. Required: within 10 %
+//    for S >= 10; the weighted fit rate ratio = a + b/S gives a within 10 % of
+//    1; the bare Néel state absorbs nothing. Reported: S = 5/2 and 5, and
+//    S = 5/2 with |S| = S (its rescaled moment is shorter by about ½).
 //
 // Usage: validate_wigner_dynamics [output_file]   (default validate_wigner_dynamics.txt)
 // Exit status 0 when every required check passes.
@@ -234,13 +244,17 @@ struct LSWT {
     }
 };
 
-void part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
+struct CaseResult {
+    double S, ratio, err;
+};
+
+CaseResult part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
     const double J = 1.0, delta = 0.05, Omega = 5.0 * J * S;
     const size_t Lsz = 32;
     const double length = casimir ? std::sqrt(S * (S + 1)) : S;
     char head[200];
     std::snprintf(head, sizeof head, "S = %g, |S| = %s", S, casimir ? "sqrt(S(S+1)), wigner_spin_S = S" : "S");
-    say("\n== B. Pair creation by x-bond modulation: %s (L = %zu, delta = %g, Omega = %g = 5JS) ==\n", head, Lsz,
+    say("\n== B. Pair creation by x-bond modulation: %s (L = %zu, delta = +-%g, Omega = %g = 5JS) ==\n", head, Lsz,
         delta, Omega);
     Lattice full(square_cell(J, true), Lsz, Lsz, 1, length);
     Lattice xb(square_cell(J, false), Lsz, Lsz, 1, length);
@@ -262,8 +276,8 @@ void part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
     std::vector<double> tt(n_obs);
     for (size_t k = 0; k < n_obs; ++k) tt[k] = double(k) * t_obs;
 
-    auto run = [&](const State& x0, std::vector<double>& dE) {
-        ModulatedSquare model{full, xb, delta, Omega};
+    auto run = [&](const State& x0, double d, std::vector<double>& dE) {
+        ModulatedSquare model{full, xb, d, Omega};
         dyn::SpinIntegrator<ModulatedSquare> integ(model, dyn::Method::SphericalMidpoint);
         State x = x0;
         const double E0 = full.total_energy_flat(x.data());
@@ -277,16 +291,24 @@ void part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
 
     // Bare Néel state: stationary under any J_x(t); absorbs nothing.
     std::vector<double> bare;
-    run(full.spins_to_state(full.spins), bare);
+    run(full.spins_to_state(full.spins), delta, bare);
     double bare_max = 0.0;
     for (double v : bare) bare_max = std::max(bare_max, std::abs(v));
 
+    // Each sample with +delta and -delta; dE = the average of the two (first order in delta cancels).
     const int n_samples = 320;
-    std::vector<std::vector<double>> dE(n_samples);
+    std::vector<std::vector<double>> dE(n_samples), dEp(n_samples);
 #pragma omp parallel for schedule(dynamic)
-    for (int s = 0; s < n_samples; ++s) run(to_state(w.sample(dyn::wigner_stream_seed(202, uint64_t(s)))), dE[s]);
+    for (int s = 0; s < n_samples; ++s) {
+        const State x0 = to_state(w.sample(dyn::wigner_stream_seed(202, uint64_t(s))));
+        std::vector<double> minus;
+        run(x0, delta, dEp[s]);
+        run(x0, -delta, minus);
+        dE[s].resize(n_obs);
+        for (size_t k = 0; k < n_obs; ++k) dE[s][k] = 0.5 * (dEp[s][k] + minus[k]);
+    }
 
-    std::vector<double> mean(n_obs, 0.0), err(n_obs, 0.0), slopes;
+    std::vector<double> mean(n_obs, 0.0), err(n_obs, 0.0), slopes, slopes_plus;
     for (size_t k = 0; k < n_obs; ++k) {
         double m = 0, m2 = 0;
         for (int s = 0; s < n_samples; ++s) {
@@ -298,8 +320,12 @@ void part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
         err[k] = std::sqrt(std::max(0.0, m2 / n_samples - m * m) / (n_samples - 1));
     }
     const double w0 = 3.0 / (J * S), w1 = 9.0 / (J * S);
-    for (int s = 0; s < n_samples; ++s) slopes.push_back(slope(tt, dE[s], w0, w1));
+    for (int s = 0; s < n_samples; ++s) {
+        slopes.push_back(slope(tt, dE[s], w0, w1));
+        slopes_plus.push_back(slope(tt, dEp[s], w0, w1));
+    }
     const phys_test::MeanErr sl = phys_test::batch_means(slopes, 16);
+    const phys_test::MeanErr slp = phys_test::batch_means(slopes_plus, 16);
 
     const LSWT th{S, J, delta, Omega};
     std::vector<double> pt(n_obs);
@@ -307,8 +333,8 @@ void part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
     const double slope_pt = slope(tt, pt, w0, w1);
     const double gr1 = th.golden_rule(1024, 0.04 * J * S), gr2 = th.golden_rule(1024, 0.02 * J * S);
 
-    curves << "# " << head << ": t, mean dE/N (Wigner ensemble), its standard error, second-order theory dE/N "
-           << "(L = " << Lsz << "), bare Neel dE/N\n";
+    curves << "# " << head << ": t, mean dE/N (Wigner ensemble, +-delta averaged), its standard error, "
+           << "second-order theory dE/N (L = " << Lsz << "), bare Neel dE/N\n";
     for (size_t k = 0; k < n_obs; ++k)
         curves << tt[k] << ' ' << mean[k] << ' ' << err[k] << ' ' << pt[k] << ' ' << bare[k] << '\n';
     curves << "\n\n";
@@ -316,17 +342,45 @@ void part_b_case(double S, bool casimir, bool required, std::ofstream& curves) {
     say("absorbed energy per site at t J S = 3, 6, 9, 12: Wigner %.5f %.5f %.5f %.5f (+- %.5f); theory %.5f %.5f %.5f "
         "%.5f\n",
         mean[12], mean[24], mean[36], mean[48], err[48], pt[12], pt[24], pt[36], pt[48]);
-    say("rate on t J S in [3, 9]: Wigner %.6f +- %.6f, second order (L = %zu) %.6f, golden rule %.6f (eta = 0.04 JS) "
-        "%.6f (eta = 0.02 JS)\n",
-        sl.mean, sl.err, Lsz, slope_pt, gr1, gr2);
+    say("rate on t J S in [3, 9]: Wigner %.6f +- %.6f (+delta runs alone %.6f +- %.6f), second order (L = %zu) %.6f, "
+        "golden rule %.6f (eta = 0.04 JS) %.6f (eta = 0.02 JS)\n",
+        sl.mean, sl.err, slp.mean, slp.err, Lsz, slope_pt, gr1, gr2);
+    const CaseResult r{S, sl.mean / slope_pt, sl.err / slope_pt};
     char buf[300];
-    std::snprintf(buf, sizeof buf, "%s: Wigner rate / perturbative rate = %.3f +- %.3f (10 %% required)", head,
-                  sl.mean / slope_pt, sl.err / slope_pt);
-    verdict(std::abs(sl.mean / slope_pt - 1.0) <= 0.10, required, buf);
+    std::snprintf(buf, sizeof buf, "%s: Wigner rate / perturbative rate = %.3f +- %.3f (+delta alone %.3f +- %.3f; "
+                  "10 %% required for S >= 10)",
+                  head, r.ratio, r.err, slp.mean / slope_pt, slp.err / slope_pt);
+    verdict(std::abs(r.ratio - 1.0) <= 0.10, required, buf);
     std::snprintf(buf, sizeof buf, "%s: Wigner rate / golden rule = %.3f", head, sl.mean / gr2);
     verdict(std::abs(sl.mean / gr2 - 1.0) <= 0.10, false, buf);
     std::snprintf(buf, sizeof buf, "%s: bare Neel start absorbs nothing (max |dE|/N = %.1e)", head, bare_max);
-    verdict(bare_max < 1e-10, required, buf);
+    verdict(bare_max < 1e-10, true, buf);
+    return r;
+}
+
+/// Weighted least-squares fit ratio = a + b/S; prints and checks the S -> infinity value a.
+void part_b_extrapolation(const std::vector<CaseResult>& rs) {
+    say("\n== B. Approach to the harmonic limit: rate ratio = a + b/S (weighted fit, |S| = sqrt(S(S+1))) ==\n");
+    double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (const CaseResult& r : rs) {
+        const double wt = 1.0 / (r.err * r.err), x = 1.0 / r.S;
+        sw += wt;
+        sx += wt * x;
+        sy += wt * r.ratio;
+        sxx += wt * x * x;
+        sxy += wt * x * r.ratio;
+    }
+    const double det = sw * sxx - sx * sx;
+    const double a = (sxx * sy - sx * sxy) / det, b = (sw * sxy - sx * sy) / det;
+    const double ea = std::sqrt(sxx / det), eb = std::sqrt(sw / det);
+    double chi2 = 0;
+    for (const CaseResult& r : rs) chi2 += std::pow((r.ratio - a - b / r.S) / r.err, 2);
+    for (const CaseResult& r : rs) say("   S = %-5g ratio %.3f +- %.3f   fit %.3f\n", r.S, r.ratio, r.err, a + b / r.S);
+    char buf[300];
+    std::snprintf(buf, sizeof buf, "S -> infinity: a = %.3f +- %.3f (10 %% of 1 required); b = %.2f +- %.2f; "
+                  "chi2 = %.1f for %zu degrees of freedom",
+                  a, ea, b, eb, chi2, rs.size() - 2);
+    verdict(std::abs(a - 1.0) <= 0.10, true, buf);
 }
 
 }  // namespace
@@ -340,8 +394,9 @@ int main(int argc, char** argv) {
     std::ofstream curves(path + ".curves");
     curves << std::setprecision(10);
     part_a();
-    part_b_case(2.5, true, true, curves);
-    part_b_case(10.0, true, true, curves);
+    std::vector<CaseResult> series;
+    for (double S : {2.5, 5.0, 10.0, 20.0, 40.0}) series.push_back(part_b_case(S, true, S >= 10.0, curves));
+    part_b_extrapolation(series);
     part_b_case(2.5, false, false, curves);
     say("\nvalidate_wigner_dynamics: %s\n", g_fail ? "FAILED" : "all required checks passed");
     if (g_out) std::fclose(g_out);

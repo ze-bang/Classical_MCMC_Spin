@@ -21,11 +21,16 @@
 //  6. Samples: every spin rescaled to the run's length, the same stream gives
 //     the same sample, and for large S (200) the mean sampled energy above the seed
 //     approaches the harmonic zero-point energy.
+//  7. spin_solver keys: a written configuration (run_info.txt lists every key)
+//     reads back as valid, with and without the Wigner start; a wigner_* key
+//     away from its default is refused with initial_state = seed.
 #include "physics_test_util.h"
+#include "classical_spin/core/spin_config.h"
 #include "classical_spin/lattice/lattice_wigner.h"
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -173,7 +178,7 @@ void compare_exact(const Square& sq, const dyn::WignerSampler& w, bool cut, cons
     bool sizes = (e.size() - off == e_exact.size());
     for (size_t k = 0; sizes && k < e_exact.size(); ++k) {
         de = std::max(de, std::abs(e[off + k] - e_exact[k]));
-        zpe += 0.5 * e_exact[k];
+        zpe += 0.25 * e_exact[k];  // each mode is listed twice (once per quadrature): sum of eps_k / 2 over modes
     }
     const double scale = 4.0 * sq.J * sq.S * sq.Delta;
     check(sizes && de < 1e-8 * scale,
@@ -310,6 +315,43 @@ void test_samples() {
     }
 }
 
+// ------------------------------------------------------------ spin_solver keys
+void test_config_keys() {
+    std::printf("\n== spin_solver keys ==\n");
+    auto errors = [](const std::string& text) {
+        std::string all;
+        for (const std::string& e : SpinConfig::from_string(text, "t", false).validation_errors()) all += e + "\n";
+        return all;
+    };
+    // run_info.txt is SpinConfig::write: it lists every key, the wigner_* ones at their defaults included.
+    auto read_back = [&](const std::string& text) {
+        std::ostringstream os;
+        SpinConfig::from_string(text, "t", false).write(os);
+        return errors(os.str());
+    };
+    auto valid = [](const std::string& errs, const std::string& what) {
+        if (!errs.empty()) std::printf("      (%s: %s)\n", what.c_str(), errs.c_str());
+        return errs.empty();
+    };
+    const std::string md = "system = honeycomb_kitaev\nsimulation_mode = molecular_dynamics\n";
+    const std::string wig =
+        md + "initial_spin_config = seed.txt\ninitial_state = wigner\nwigner_T = 0.1\nwigner_cutoff = 0.001\n";
+    check(valid(errors(md), "seed start") && valid(read_back(md), "seed start, read back"),
+          "default start (initial_state = seed): the written configuration reads back as valid");
+    check(valid(errors(wig), "wigner start") && valid(read_back(wig), "wigner start, read back"),
+          "initial_state = wigner: the written configuration reads back as valid");
+    check(valid(errors(md + "wigner_T = 0\nwigner_torque_tol = 0.0001\n"), "defaults"),
+          "wigner_* keys at their defaults are accepted with initial_state = seed");
+    for (const char* kv : {"wigner_T = 0.1", "wigner_seed = 3", "wigner_cutoff = 0.01", "wigner_spin_S = 2.5",
+                           "wigner_torque_tol = 0.001"}) {
+        const std::string key = std::string(kv).substr(0, std::string(kv).find(' '));
+        check(errors(md + kv + "\n").find(key + " is read only with initial_state = wigner") != std::string::npos,
+              std::string(kv) + " with initial_state = seed: refused");
+    }
+    check(errors(md + "initial_state = thermal\n").find("initial_state must be seed") != std::string::npos,
+          "an unknown initial_state is refused");
+}
+
 }  // namespace
 
 int main() {
@@ -318,5 +360,6 @@ int main() {
     test_square_heisenberg();
     test_refusals();
     test_samples();
+    test_config_keys();
     return finish("test_wigner_start");
 }
