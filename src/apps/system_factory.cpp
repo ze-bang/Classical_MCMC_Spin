@@ -83,20 +83,31 @@ bool is_dynamics_mode(SimulationType s) {
            s == SimulationType::TWOD_COHERENT_SPECTROSCOPY;
 }
 
+}  // namespace
+
+std::string spin_model_mode_refusal(bool uniform_length, SimulationType mode, const std::string& mode_name) {
+    if (!uniform_length && is_dynamics_mode(mode))
+        return "the sites have different spin lengths S; " + mode_name +
+               " integrates one spin length for every site, so it is refused for this model "
+               "(Monte Carlo modes take it: the lengths are folded into the couplings)";
+    return {};
+}
+
+namespace {
+
 /// system = spin_model: the classical limit of the model file as one cell
-/// holding every site (docs/SPIN_MODEL.md).
+/// holding every site (docs/SPIN_MODEL.md). The refusals here are the ones
+/// `spin_solver --support` reports (support_query.cpp).
 std::unique_ptr<Lattice> make_spin_model_lattice(const SpinConfig& config) {
     namespace sm = classical_spin::spin_model;
     const sm::Model model = sm::read_model_file(config.model_file);
     const sm::ClassicalModel cm = sm::classical_limit(model, sm::parse_length_convention(config.model_spin_length));
     const SimulationType run =
         (config.simulation == SimulationType::PARAMETER_SWEEP) ? config.sweep_base_simulation : config.simulation;
-    if (!cm.uniform_length && is_dynamics_mode(run))
-        throw invalid_argument(config.model_file + ": the sites have different spin lengths S; " +
-                               config.get(config.simulation == SimulationType::PARAMETER_SWEEP
-                                              ? "sweep_base_simulation" : "simulation_mode") +
-                               " integrates one spin length for every site, so it is refused for this model "
-                               "(Monte Carlo modes take it: the lengths are folded into the couplings)");
+    const std::string why = spin_model_mode_refusal(
+        cm.uniform_length, run,
+        config.get(config.simulation == SimulationType::PARAMETER_SWEEP ? "sweep_base_simulation" : "simulation_mode"));
+    if (!why.empty()) throw invalid_argument(config.model_file + ": " + why);
     cout << sm::describe(model, cm) << endl;
     auto lattice = std::make_unique<Lattice>(sm::make_unit_cell(model, cm), 1, 1, 1, cm.engine_spin_length);
     lattice->energy_offset = cm.constant;

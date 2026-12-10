@@ -1,0 +1,4 @@
+{"format": "spin_model/1", "name": "repeated_site", "description": "A three-site chain with a product Sz_0 Sz_0 Sz_1 (refused: a site appears twice in a multi-spin product).",
+ "N": 3, "S": 1.0,
+ "terms": [{"exchange": 1.0, "sites": [0, 1]}, {"exchange": 1.0, "sites": [1, 2]},
+           {"c": 0.3, "ops": [["Sz", 0], ["Sz", 0], ["Sz", 1]]}]}

@@ -1,0 +1,4 @@
+{"format": "spin_model/1", "name": "three_factors_one_site", "description": "An S = 3/2 dimer with a cubic single-ion term (Sz)^3 (refused: the engine takes at most two factors on one site).",
+ "N": 2, "S": 1.5,
+ "terms": [{"exchange": 1.0, "sites": [0, 1]},
+           {"c": 0.25, "ops": [["Sz", 0], ["Sz", 0], ["Sz", 0]]}]}

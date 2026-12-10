@@ -30,6 +30,7 @@
 // --- Forward declarations -------------------------------------------------
 
 struct SpinConfig;
+enum class SimulationType;
 
 class UnitCell;
 class Lattice;
@@ -48,6 +49,23 @@ std::unique_ptr<Lattice> make_lattice(const SpinConfig& config);
 
 /// TmFeO3 mixed SU(2)+SU(3) system with its initial state and damping.
 std::unique_ptr<MixedLattice> make_mixed_lattice(const SpinConfig& config);
+
+/// system = spin_model: why simulation `mode` (named `mode_name` in the
+/// message) cannot run a model whose classical limit has the given
+/// uniform_length; empty if it can. A run (make_lattice) refuses with this
+/// sentence, and `spin_solver --support` reports it, so the two agree.
+std::string spin_model_mode_refusal(bool uniform_length, SimulationType mode, const std::string& mode_name);
+
+// --- Capability query (support_query.cpp) ----------------------------------
+
+/**
+ * `spin_solver --support MODEL.json [--model-spin-length S|quantum]`: print
+ * one `support/1` JSON document (which tasks this code can run for the
+ * spin_model/1 file, and why not) to stdout. Returns the exit status: 0 when
+ * the document was printed, 2 when the file cannot be read or the options are
+ * wrong. Runs without MPI (main() calls it before MPI_Init).
+ */
+int support_main(int argc, char** argv);
 
 // NCTO: make_ncto_lattice(config), classical_spin/lattice/phonon_config.h.
 

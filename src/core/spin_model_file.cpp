@@ -895,13 +895,15 @@ ClassicalModel classical_limit(const Model& m, LengthConvention convention) {
         }
     }
     if (n_refused > 0) {
+        // One line per refused product; `spin_solver --support` reports the same lines as its reasons.
+        if (n_refused > refused.size())
+            refused.push_back("... and " + std::to_string(n_refused - refused.size()) + " more refused product(s)");
         std::string msg = m.source + ": " + std::to_string(n_refused) +
                           " product(s) cannot be treated by the classical engine. It takes a field (one factor on one "
                           "site), a single-ion term (two factors on one site), exchange (one factor on each of two "
                           "sites) and three-spin terms (one factor on each of three sites). Refused:";
         for (const std::string& r : refused) msg += "\n  " + r;
-        if (n_refused > refused.size()) msg += "\n  ... and " + std::to_string(n_refused - refused.size()) + " more";
-        throw ModelFileError(msg);
+        throw ModelFileError(msg, refused);
     }
 
     // Real parts; the imaginary parts must vanish for a Hermitian H.

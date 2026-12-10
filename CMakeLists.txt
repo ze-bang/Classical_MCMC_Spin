@@ -533,6 +533,7 @@ add_optimized_executable(spin_solver
     src/apps/runners_population_annealing.cpp
     src/apps/runners_mixed.cpp
     src/apps/runners_parameter_sweep.cpp
+    src/apps/support_query.cpp
 )
 
 # Provenance for spin_solver's run_info.txt: git describe ("unknown" outside a
@@ -698,6 +699,9 @@ target_compile_definitions(test_config PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAK
 # test_spin_model_file reads the spin_model files and reference energies in tests/data/spin_model.
 target_compile_definitions(test_spin_model_file PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_optimized_executable(test_md_mpi_scan tests/test_md_mpi_scan.cpp)
+# `spin_solver --support` end to end (tests/test_support_query.cpp): runs spin_solver.
+add_optimized_executable(test_support_query tests/test_support_query.cpp)
+target_compile_definitions(test_support_query PRIVATE CLASSICAL_SPIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 # Dynamics validation of the truncated-Wigner start (docs/WIGNER_START.md): not a ctest
 # (a few minutes on 16 cores); run by hand or in a validation job.
 add_optimized_executable(validate_wigner_dynamics tests/validate_wigner_dynamics.cpp)
@@ -791,6 +795,12 @@ if(BUILD_TESTING)
                              ENVIRONMENT "OMP_NUM_THREADS=1"
                              WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
     endif()
+    # The support/1 answer of every spin_model example and of crafted refusals: the
+    # schema, a short real run for every "can", the run's own refusal for every "cannot".
+    add_test(NAME support_query
+             COMMAND test_support_query $<TARGET_FILE:spin_solver> ${MPIEXEC_EXECUTABLE})
+    set_tests_properties(support_query PROPERTIES TIMEOUT 600 LABELS "physics;smoke"
+                         ENVIRONMENT "OMP_NUM_THREADS=1")
     # End-to-end smoke tests of every simulation mode, sweeps (uneven MPI
     # splits, typed keys, PT groups), provenance and error exits.
     add_test(NAME smoke_spin_solver

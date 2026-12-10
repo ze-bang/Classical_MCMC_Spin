@@ -81,6 +81,10 @@ string broadcast_config_text(const string& path, int rank, string& error) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // `spin_solver --support MODEL.json`: the capability answer (support/1),
+    // read from the file alone; no MPI, no run.
+    if (argc > 1 && string(argv[1]) == "--support") return support_main(argc, argv);
+
     // The library runs OpenMP regions between MPI calls made by the master thread.
     int provided = 0;
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
@@ -116,7 +120,8 @@ int main(int argc, char** argv) {
         // collective, so finalising is safe.
         if (rank == 0) {
             cerr << "[rank 0] error: " << (error.empty() ? string("configuration rejected on another rank") : error)
-                 << "\nUsage: " << argv[0] << " [config_file]" << endl;
+                 << "\nUsage: " << argv[0] << " [config_file]"
+                 << "\n       " << argv[0] << " --support MODEL.json [--model-spin-length S|quantum]" << endl;
         }
         MPI_Finalize();
         return 1;

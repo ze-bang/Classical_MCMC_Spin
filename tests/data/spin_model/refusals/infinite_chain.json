@@ -1,0 +1,3 @@
+{"format": "spin_model/1", "name": "infinite_chain", "description": "The unit cell of an infinite Heisenberg chain (refused: classical Monte Carlo needs a finite cluster).",
+ "N": 1, "S": 0.5, "bc": "infinite",
+ "terms": [{"exchange": 1.0, "sites": [0, 1]}]}

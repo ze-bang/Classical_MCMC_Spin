@@ -107,6 +107,46 @@ reference reader when the hash must match across codes.
 
 Energies are reported in the file's `energy_unit` and include its constant.
 
+## Asking before running: `spin_solver --support`
+
+`spin_solver --support MODEL.json` answers "which tasks can this code run for this model file?" without running
+anything. It prints one JSON document in the `support/1` shape that a planner can ask of every spin code, and exits 0:
+
+```json
+{"schema": "support/1", "code": "Classical_MCMC_Spin", "version": "1.0.1-285-g1a2b3c4", "commit": "1a2b3c4",
+ "model_hash": "<the model hash>", "spin_model_version": "1.0.0",
+ "tasks": {
+  "ground_state": {"can": true, "engine": "simulated_annealing", "cost": null, "reasons": [], "approximation": "classical limit (spins as vectors of length S)"},
+  "spectrum": {"can": false, "engine": null, "cost": null, "reasons": ["spin_solver has no quantum energy levels: it treats every spin as a classical vector"]},
+  "thermodynamics": {"can": true, "engine": "parallel_tempering", ...},
+  "dynamics": {"can": true, "engine": "molecular_dynamics", ...},
+  "quench": {"can": false, "engine": null, "cost": null, "reasons": ["spin_solver has no quantum time evolution: ..."]},
+  "classical_order": {"can": true, "engine": "parallel_tempering", ...}}}
+```
+
+- **Tasks.** `ground_state` is the classical ground state, by simulated annealing. `thermodynamics` and
+  `classical_order` (energy, specific heat, order parameters and ordering temperature against temperature) use
+  parallel tempering. `dynamics` (S(q, ω), the dynamical structure factor) uses Landau–Lifshitz molecular dynamics.
+  `spectrum` (quantum energy levels) and `quench` (quantum time evolution after a sudden change of H) are never
+  possible here. `engine` is the `simulation_mode` that runs the task, or null when no mode can.
+- **Can.** A task is "can" when a run of its engine on this file would start. Its `approximation` says what the
+  answer gives up: "classical limit (spins as vectors of length S)", or length √(S(S+1)) with
+  `--model-spin-length quantum` (the `model_spin_length` key of a run).
+- **Cannot.** `reasons` holds one sentence per obstacle, exactly as a run states it: each refused product (four or
+  more spins, three or more factors on one site, a repeated site), a non-Hermitian H, an infinite model, a
+  lattice-form or invalid file. Sites with different S refuse only `dynamics`; the Monte Carlo tasks stay "can".
+- **Same code path.** The answer is built by the functions a run uses (reading the file, the model hash, the
+  classical limit, the per-mode check), so the answer and a real run cannot disagree. The test
+  `support_query` checks this end to end on every example and refusal.
+- **Fields.** `version` is `git describe` of the build and `commit` its short hash (both null for a build outside a
+  git checkout). `model_hash` is the model hash of the file (null when the file is refused before its terms are
+  read: invalid, lattice form, or infinite). `spin_model_version` is the release of the reference reader whose
+  conventions this reader follows. `cost` is null: there is no cost estimate yet.
+- **Exit status.** 2, with nothing on stdout, only when the file cannot be read at all or an option is wrong. A
+  file that is readable but refused gives exit 0 and a document whose tasks say why.
+
+The query uses no MPI and runs no simulation; it reads the file once.
+
 ## The old `custom` system
 
 `system = custom` was listed in the configuration but never implemented: it always stopped with "not implemented".
@@ -131,3 +171,9 @@ Energies are reported in the file's `energy_unit` and include its constant.
 ranks, population annealing, molecular dynamics, pump-probe), reruns `run_info.txt` bitwise, and checks the
 refusals end to end. `tests/spin_model/make_reference.py` regenerates `tests/data/spin_model` from the reference
 reader.
+
+`tests/test_support_query.cpp` (ctest `support_query`) runs `spin_solver --support` on every example, on the crafted
+refusals in `tests/data/spin_model/refusals` (a four-spin product, three factors on one site, an infinite model, a
+repeated site, a non-Hermitian H) and on a lattice-form file. It checks the `support/1` shape and the model hash, then
+runs every engine the answer names: each "can" completes a short run, and each "cannot" run fails with every one of
+the answer's reasons in its log.

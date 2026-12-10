@@ -1,0 +1,5 @@
+{"format": "spin_model/1", "name": "four_spin_product", "description": "A plaquette with a four-spin product (refused: the classical engine takes products of at most three spins).",
+ "N": 4, "S": 0.5,
+ "terms": [{"exchange": 1.0, "sites": [0, 1]}, {"exchange": 1.0, "sites": [1, 2]}, {"exchange": 1.0, "sites": [2, 3]},
+           {"exchange": 1.0, "sites": [3, 0]},
+           {"c": 0.5, "ops": [["Sz", 0], ["Sz", 1], ["Sz", 2], ["Sz", 3]]}]}

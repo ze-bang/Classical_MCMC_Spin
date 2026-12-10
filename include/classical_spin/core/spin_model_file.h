@@ -40,6 +40,7 @@
 #include <complex>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -53,9 +54,27 @@ namespace spin_model {
 class ModelFileError : public std::invalid_argument {
 public:
     using std::invalid_argument::invalid_argument;
+    /// An error that lists several obstacles (the refused products): the
+    /// message holds each of `reasons` on its own line.
+    ModelFileError(const std::string& what, std::vector<std::string> reasons)
+        : std::invalid_argument(what),
+          reasons_(std::make_shared<const std::vector<std::string>>(std::move(reasons))) {}
+    /// One sentence per obstacle, each also in what(); empty when the message
+    /// is a single reason.
+    const std::vector<std::string>& reasons() const {
+        static const std::vector<std::string> none;
+        return reasons_ ? *reasons_ : none;
+    }
+
+private:
+    std::shared_ptr<const std::vector<std::string>> reasons_;   // shared: copying an exception must not throw
 };
 
 inline constexpr const char* kFormat = "spin_model/1";
+/// The release of the reference reader `spin_model` whose conventions (model
+/// hash, classical energy) this reader follows; tests/data/spin_model was
+/// written by it.
+inline constexpr const char* kSpinModelVersion = "1.0.0";
 
 /// Classical spin length: S (default) or the quantum length sqrt(S(S+1)).
 enum class LengthConvention { S, Quantum };
