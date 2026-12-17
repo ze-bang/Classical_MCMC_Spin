@@ -94,16 +94,6 @@ inline Method parse_geometric_method(std::string_view name) {
                                 "' (valid: spherical_midpoint, depondt, color_split, color_split4)");
 }
 
-inline const char* method_name(Method m) {
-    switch (m) {
-        case Method::SphericalMidpoint: return "spherical_midpoint";
-        case Method::Depondt:           return "depondt";
-        case Method::ColorSplit:        return "color_split";
-        case Method::ColorSplit4:       return "color_split4";
-    }
-    return "?";
-}
-
 /// Normalisation of the damped equation of motion (see the header comment).
 enum class DampingForm { LandauLifshitz, Gilbert };
 

@@ -119,14 +119,6 @@ public:
         return pulses_.empty() ? 0.0 : 0.25 * h;
     }
 
-    /// True when every pulse is negligible on [t_lo, t_hi].
-    bool negligible_on(double t_lo, double t_hi) const {
-        for (const auto& p : pulses_) {
-            if (t_hi > p.t_center - p.half_support() && t_lo < p.t_center + p.half_support()) return false;
-        }
-        return true;
-    }
-
 private:
     std::size_t n_sub_ = 0, dim_ = 0;
     std::vector<Pulse> pulses_;

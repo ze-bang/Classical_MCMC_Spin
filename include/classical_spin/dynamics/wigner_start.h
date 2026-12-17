@@ -147,8 +147,6 @@ public:
     const std::vector<double>& mode_energies() const { return eps_; }
     size_t n_cut_quadratures() const { return n_cut_q_; }
     const Eigen::Vector3d& direction(size_t i) const { return n_[i]; }
-    const Eigen::Vector3d& frame_u(size_t i) const { return u_[i]; }
-    const Eigen::Vector3d& frame_v(size_t i) const { return v_[i]; }
     double expansion_length(size_t i) const { return S_[i]; }
 
     /// Mode energy weight ε (n_B(ε, T) + ½) = (ε/2) coth(ε / 2T) (ε/2 at T = 0).
