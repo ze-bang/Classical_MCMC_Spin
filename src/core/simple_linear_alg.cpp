@@ -106,11 +106,6 @@ void StructureConstants::set_permutation(SpinTensor3& A, size_t a, size_t b, siz
 }
 
 // Global structure constants (definition)
-const SpinTensor3& get_SU2_structure() {
-    static const SpinTensor3 SU2_structure = StructureConstants::SU2_structure_constant();
-    return SU2_structure;
-}
-
 const SpinTensor3& get_SU3_structure() {
     static const SpinTensor3 SU3_structure = StructureConstants::SU3_structure_constant();
     return SU3_structure;
@@ -146,21 +141,6 @@ SpinVector cross_prod_SU3(const SpinVector& a, const SpinVector& b) {
     }
     
     return result;
-}
-
-// General cross product that dispatches based on dimension
-SpinVector cross_product(const SpinVector& a, const SpinVector& b) {
-    if (a.size() != b.size()) {
-        throw std::invalid_argument("Vectors must have same dimension for cross product");
-    }
-    
-    if (a.size() == 3) {
-        return cross_prod_SU2(a, b);
-    } else if (a.size() == 8) {
-        return cross_prod_SU3(a, b);
-    } else {
-        throw std::invalid_argument("Cross product only defined for N=3 (SU2) or N=8 (SU3)");
-    }
 }
 
 // Trilinear contraction: sum_ijk M_ijk * a_i * b_j * c_k
@@ -289,11 +269,6 @@ void seed_lehman_from_rank(unsigned long long key) {
     seed_lehman(splitmix64(master ^ splitmix64(key ^ 0x9E3779B97F4A7C15ULL)));
 }
 
-void seed_lehman_thread(unsigned long long key) {
-    const unsigned long long master = lehman_master_seed.load(std::memory_order_relaxed);
-    set_thread_state(expand_seed(master ^ splitmix64(key + 0xA0761D6478BD642FULL)));
-}
-
 void seed_lehman_stream(unsigned long long stream_seed) {
     set_thread_state(expand_seed(splitmix64(stream_seed ^ 0x8BB84B93962EACC9ULL)));
 }
@@ -306,17 +281,4 @@ unsigned long long derive_seed_from_master(unsigned long long key) {
     const unsigned long long master =
         lehman_master_seed.load(std::memory_order_relaxed);
     return splitmix64(master ^ (key * 0xD1B54A32D192ED03ULL));
-}
-
-// Norm functions for arrays of vectors
-double norm_average(const std::vector<SpinVector>& vecs) {
-    double total = 0.0;
-    size_t count = 0;
-    
-    for (const auto& v : vecs) {
-        total += v.squaredNorm();
-        count += v.size();
-    }
-    
-    return total / count;
 }

@@ -28,13 +28,7 @@ private:
 };
 
 // Global structure constants (lazy initialization) - defined in simple_linear_alg.cpp
-const SpinTensor3& get_SU2_structure();
 const SpinTensor3& get_SU3_structure();
-
-// Matrix-vector multiplication using Eigen
-inline SpinVector multiply(const SpinMatrix& M, const SpinVector& v) {
-    return M * v;
-}
 
 // Bilinear contraction: a^T * M * b
 inline double contract(const SpinVector& a, const SpinMatrix& M, const SpinVector& b) {
@@ -51,7 +45,6 @@ SpinVector contract_trilinear_field(const SpinTensor3& M,
 // Cross product functions - defined in simple_linear_alg.cpp
 SpinVector cross_prod_SU2(const SpinVector& a, const SpinVector& b);
 SpinVector cross_prod_SU3(const SpinVector& a, const SpinVector& b);
-SpinVector cross_product(const SpinVector& a, const SpinVector& b);
 
 // -----------------------------------------------------------------------------
 // Sparse SU(3) cross product, hot-loop variant.
@@ -168,11 +161,6 @@ inline void cross_prod_SU3_flat(const double* __restrict H,
     }
 }
 
-// Transpose 2D matrix
-inline SpinMatrix transpose2D(const SpinMatrix& M) {
-    return M.transpose();
-}
-
 // Transpose 3D tensor - defined in simple_linear_alg.cpp
 SpinTensor3 transpose3D(const SpinTensor3& T, size_t N1, size_t N2, size_t N3);
 
@@ -189,10 +177,8 @@ SpinTensor3 transpose3D(const SpinTensor3& T, size_t N1, size_t N2, size_t N3);
 //     reproducible for a fixed (seed, MPI layout, thread count).
 //   * `seed_lehman_from_rank(key)` mixes `key` (MPI rank, trial index, ...)
 //     into the master: call it from the main thread only.
-//   * `seed_lehman_thread(key)` seeds only the calling thread from
-//     (master, key), for per-replica streams inside parallel regions;
-//     `seed_lehman_stream(seed)` from an explicit seed (layout-independent
-//     streams, e.g. population annealing).
+//   * `seed_lehman_stream(seed)` seeds only the calling thread from an
+//     explicit seed (layout-independent streams, e.g. population annealing).
 //   * Seeds are expanded to 128 bits through splitmix64 and the first draws
 //     discarded, so nearby seeds give unrelated streams (the previous
 //     `state = seed << 1 | 1` made the first output exactly zero).
@@ -226,9 +212,6 @@ inline unsigned long long splitmix64(unsigned long long x) {
 // process master seed and reseed the calling thread. Main thread only.
 void seed_lehman_from_rank(unsigned long long key);
 
-// Seed only the calling thread from (master, key); leaves global state alone.
-void seed_lehman_thread(unsigned long long key);
-
 // Seed only the calling thread from an explicit 64-bit stream seed,
 // independent of the (per-rank) master: streams keyed on a seed shared by all
 // ranks and a global index stay the same whatever the MPI/thread layout.
@@ -243,38 +226,7 @@ unsigned long long lehman_master_seed_value();
 // values.
 unsigned long long derive_seed_from_master(unsigned long long key);
 
-// Standard C++ random number generators
-inline double random_double(double min, double max, std::mt19937& gen) {
-    std::uniform_real_distribution<double> dis(min, max);
-    return dis(gen);
-}
-
-inline int random_int(int min, int max, std::mt19937& gen) {
-    std::uniform_int_distribution<> dis(min, max);
-    return dis(gen);
-}
-
 // Utility functions
-template<typename T>
-std::vector<T> logspace(T start, T end, int num) {
-    std::vector<T> result;
-    if (num <= 0) return result;
-    
-    if (num == 1) {
-        result.push_back(std::pow(10, start));
-        return result;
-    }
-    
-    T step = (end - start) / (num - 1);
-    
-    for (int i = 0; i < num; ++i) {
-        T exponent = start + i * step;
-        result.push_back(std::pow(10, exponent));
-    }
-    
-    return result;
-}
-
 template<typename T>
 T variance(const std::vector<T>& data) {
     T mean = 0;
@@ -291,8 +243,5 @@ T variance(const std::vector<T>& data) {
     
     return var;
 }
-
-// Norm functions for arrays of vectors - defined in simple_linear_alg.cpp
-double norm_average(const std::vector<SpinVector>& vecs);
 
 #endif // LIN_ALG_REFACTORED_H

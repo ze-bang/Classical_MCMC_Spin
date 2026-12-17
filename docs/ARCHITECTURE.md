@@ -60,8 +60,9 @@ integrators, the `mc::ReplicaModel` concept (`SpinLatticeReplica<L>`,
   generator per thread. `seed_lehman(seed)` expands the seed with splitmix64
   and bumps a generation counter, so every OpenMP worker reseeds its stream
   from `(master, thread id)` the next time it draws; `seed_lehman_from_rank`
-  derives per-rank streams; `seed_lehman_thread(key)` gives per-replica streams
-  inside parallel regions. `random_double_lehman` is uniform on [0, 1) with 53
+  derives per-rank streams; `seed_lehman_stream(seed)` seeds the calling thread
+  from an explicit seed (layout-independent streams, as in population
+  annealing). `random_double_lehman` is uniform on [0, 1) with 53
   bits, `random_index_lehman` is unbiased (Lemire), `random_point_on_sphere`
   is uniform on S^{n−1}. No algorithm reseeds from the wall clock: the only
   entropy source is the `seed` config key (0 = `random_device` on rank 0,
