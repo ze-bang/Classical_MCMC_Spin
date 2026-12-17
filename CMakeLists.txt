@@ -598,8 +598,8 @@ add_optimized_executable(test_fe_global_frame_equivalence src/apps/test_tmfeo3_f
 
 # Stand-alone utility to project an existing TmFeO3 SU(3) seed file onto
 # the closest physical qutrit pure-state representation, fixing the
-# negative-density-eigenvalue defect documented in
-# docs/tmfeo3_notes.tex (positive-cone section).
+# negative-density-eigenvalue defect (conventions and references in the
+# header of the source file).
 add_optimized_executable(fix_tmfeo3_su3_seed src/apps/fix_tmfeo3_su3_seed.cpp)
 
 # Regression test for Ingredient XVIII: pulse-drive trajectories at
