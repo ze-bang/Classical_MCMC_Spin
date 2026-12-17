@@ -197,3 +197,12 @@ docs/chi_activity_table.*
 docs/chi_bonds_3d_structure.*
 docs/chi_fe_frames.*
 docs/chi_tm_frames.*
+
+# Compound-specific analysis / reader scripts
+util/*tmfeo3*
+util/aux/*tmfeo3*
+util/aux/visualize_TmFe_coupling.py
+util/classical_solvers/bcao_*
+util/classical_solvers/*_BCAO.py
+util/readers/reader_TmFeO3.py
+util/readers_new/reader_TmFeO3*
