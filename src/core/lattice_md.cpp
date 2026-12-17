@@ -166,14 +166,6 @@ void Lattice::landau_lifshitz_rhs(const double* x, double* dxdt, double t, const
     }
 }
 
-SpinVector Lattice::drive_field_at_time(double t, size_t site_index) const {
-    double f[DriveSchedule::kMaxPulses];
-    active_drive.envelopes(t, f);
-    SpinVector B = SpinVector::Zero(spin_dim);
-    active_drive.accumulate(site_index % N_atoms, f, B.data());
-    return B;
-}
-
 vector<double> Lattice::local_polarisation(const vector<SpinVector>& field_global) const {
     if (field_global.size() != N_atoms) {
         throw std::invalid_argument("pulse polarisation: need one direction per sublattice (" +
@@ -639,31 +631,6 @@ void Lattice::molecular_dynamics(double T_start, double T_end, double dt_initial
         }
     }
 }
-
-// ---- Lattice::collect_energy_samples ----
-    vector<double> Lattice::collect_energy_samples(size_t n_samples, size_t interval,
-                                         double T, bool gaussian_move, double& sigma,
-                                         size_t overrelaxation_rate) {
-        vector<double> energies;
-        energies.reserve(n_samples / interval + 1);
-
-        for (size_t i = 0; i < n_samples; ++i) {
-            if (overrelaxation_rate > 0) {
-                overrelaxation(T);
-                if (i % overrelaxation_rate == 0) {
-                    metropolis(T, gaussian_move, sigma);
-                }
-            } else {
-                metropolis(T, gaussian_move, sigma);
-            }
-
-            if (i % interval == 0) {
-                energies.push_back(total_energy(spins));
-            }
-        }
-
-        return energies;
-    }
 
 // ============================================================
 // Pulse drives

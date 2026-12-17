@@ -90,8 +90,9 @@ integrators, the `mc::ReplicaModel` concept (`SpinLatticeReplica<L>`,
 
 `lattice/lattice.h` with the heavy members in `src/core/lattice_{mc,md,pt,observables}.cpp`.
 
-* **Kernel layer.** One templated kernel `accumulate_exchange_field(site,
-  spin_of, H)` evaluates the bilinear + trilinear field of a site for any spin
+* **Kernel layer.** One templated kernel `accumulate_exchange_field_d<D>(site,
+  spin_of, H)` (spin dimension D = 3 or 8 fixed at compile time, 0 = any)
+  evaluates the bilinear + trilinear field of a site for any spin
   source (stored spins, a flat ODE state, a trial value); `linear_field`,
   `onsite_energy`, `site_energy_diff`, `get_local_field(_flat)` and
   `total_energy` are all built on it, so ΔE, fields and energies cannot drift

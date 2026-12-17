@@ -209,8 +209,6 @@ public:
     std::vector<Estimate> dimer_structure_factor_estimate(const Eigen::Vector3d& q, bool connected = true) const;
     /** Legacy: real parts of dimer_structure_factor(); needs spin_dim == 3. */
     std::array<Eigen::MatrixXd, 3> compute_Sq_dimer(const Eigen::Vector3d& q, bool connected = true) const;
-    /** Legacy: Σ_α of compute_Sq_dimer(). */
-    Eigen::MatrixXd compute_Sq_dimer_total(const Eigen::Vector3d& q, bool connected = true) const;
 
     // ------------------------------------------------------------------
     // Bookkeeping

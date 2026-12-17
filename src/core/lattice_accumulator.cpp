@@ -730,12 +730,6 @@ std::array<Eigen::MatrixXd, 3> RealSpaceCorrelationAccumulator::compute_Sq_dimer
     return {S[0].real(), S[1].real(), S[2].real()};
 }
 
-Eigen::MatrixXd RealSpaceCorrelationAccumulator::compute_Sq_dimer_total(const Eigen::Vector3d& q,
-                                                                       bool connected) const {
-    const std::array<Eigen::MatrixXd, 3> S = compute_Sq_dimer(q, connected);
-    return S[0] + S[1] + S[2];
-}
-
 // ============================================================================
 // Bookkeeping
 // ============================================================================

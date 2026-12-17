@@ -1097,16 +1097,6 @@ public:
         }
     }
 
-    template<typename SpinOf>
-    inline void accumulate_exchange_field(size_t site, const SpinOf& spin_of,
-                                          double* __restrict H_out) const {
-        switch (spin_dim) {
-            case 3:  accumulate_exchange_field_d<3>(site, spin_of, H_out); break;
-            case 8:  accumulate_exchange_field_d<8>(site, spin_of, H_out); break;
-            default: accumulate_exchange_field_d<0>(site, spin_of, H_out); break;
-        }
-    }
-
     /// g = -B_i + Σ J S_j + trilinear: the S_i-independent part of ∂E/∂S_i.
     template<int DC, typename SpinOf>
     inline void linear_field_d(size_t site, const SpinOf& spin_of, double* g) const {
@@ -1405,15 +1395,6 @@ public:
         }
     }
 
-    /**
-     * Energy gradient of site `site_index` in an arbitrary configuration.
-     */
-    SpinVector get_local_field_lattice(const SpinConfig& curr_spins, size_t site_index) const {
-        SpinVector H(spin_dim);
-        get_local_field_flat_impl(SpinsView{curr_spins}, site_index, H.data());
-        return H;
-    }
-
     // ============================================================
     // AUTOCORRELATION ANALYSIS
     // ============================================================
@@ -1468,37 +1449,6 @@ public:
         }
         
         return M_sub;
-    }
-
-    /**
-     * Compute magnetization for each sublattice from flat state array
-     * 
-     * @param state_flat Flat spin state array [lattice_size * spin_dim]
-     * @param M_sub_out Output: N_atoms SpinVectors for sublattice magnetizations (in local frame)
-     */
-    void magnetization_sublattice_from_flat(const double* state_flat, 
-                                             vector<SpinVector>& M_sub_out) const {
-        size_t n_cells = dim1 * dim2 * dim3;
-        
-        M_sub_out.resize(N_atoms);
-        for (size_t atom = 0; atom < N_atoms; ++atom) {
-            M_sub_out[atom] = SpinVector::Zero(spin_dim);
-        }
-        
-        // Sum over all sites (in local frame)
-        for (size_t i = 0; i < lattice_size; ++i) {
-            size_t atom = i % N_atoms;
-            const double* spin_ptr = state_flat + i * spin_dim;
-            
-            for (size_t mu = 0; mu < spin_dim; ++mu) {
-                M_sub_out[atom](mu) += spin_ptr[mu];
-            }
-        }
-        
-        // Normalize
-        for (size_t atom = 0; atom < N_atoms; ++atom) {
-            M_sub_out[atom] /= double(n_cells);
-        }
     }
 
     // ============================================================
@@ -1755,31 +1705,6 @@ public:
     }
 
     /**
-     * Compute scalar chirality on kagome triangles
-     * χ = S1 · (S2 × S3) per intra-cell triangle
-     * 
-     * Triangle vertices: 1(i,j,k), 2(i,j,k), 3(i,j,k)
-     * Edges: (1-2) Jy, (2-3) Jz, (3-1) Jx — all intra-cell
-     * 
-     * @return Average scalar chirality per triangle (1 triangle per unit cell)
-     */
-    double compute_kagome_scalar_chirality() const {
-        return compute_pyrochlore_order_parameters_fast().scalar_chirality;
-    }
-    
-    /**
-     * Compute vector chirality on kagome triangles
-     * κ = S1 × S2 + S2 × S3 + S3 × S1 per intra-cell triangle
-     * 
-     * Triangle vertices: 1(i,j,k), 2(i,j,k), 3(i,j,k)
-     * 
-     * @return Average vector chirality (3-component) per triangle
-     */
-    Eigen::Vector3d compute_kagome_vector_chirality() const {
-        return compute_pyrochlore_order_parameters_fast().vector_chirality;
-    }
-    
-    /**
      * Compute component-resolved nematic bond order on kagome NN bonds
      * 
      * Uses bilinear_partners to enumerate all NN bonds automatically.
@@ -1922,59 +1847,9 @@ public:
         return Q_sum;
     }
     
-    /**
-     * Compute monopole density decomposed by sublattice type
-     * 
-     * For a 3-in-1-out monopole, the "type" is determined by which sublattice μ
-     * has the minority spin (the 1-out). Similarly for 1-in-3-out.
-     * 
-     * Returns a 4-component vector:
-     *   density[μ] = fraction of tetrahedra where sublattice μ is the minority
-     * 
-     * For ice-rule states (2-in-2-out) or double monopoles (4-in or 4-out),
-     * no sublattice is counted as minority.
-     * 
-     * @return Eigen::Vector4d with monopole density per sublattice type
-     */
-    Eigen::Vector4d compute_monopole_density_by_sublattice() const {
-        return compute_pyrochlore_order_parameters_fast().monopole_by_sublattice;
-    }
-    
-    /**
-     * Compute all kagome order parameters at once
-     * Uses the fast single-pass implementation internally.
-     * 
-     * @return Tuple of (scalar_chirality, vector_chirality, nematic_order_matrix)
-     */
-    std::tuple<double, Eigen::Vector3d, Eigen::Matrix3d> compute_kagome_order_parameters() const {
-        auto params = compute_pyrochlore_order_parameters_fast();
-        return {params.scalar_chirality, params.vector_chirality, params.nematic_order};
-    }
-    
-    /**
-     * Compute all monopole diagnostics at once
-     * Uses the fast single-pass implementation internally.
-     * 
-     * @return Tuple of (monopole_density (signed), monopole_by_sublattice)
-     */
-    std::tuple<double, Eigen::Vector4d> compute_monopole_diagnostics() const {
-        auto params = compute_pyrochlore_order_parameters_fast();
-        return {params.monopole_density, params.monopole_by_sublattice};
-    }
-
     // ============================================================
     // COMPREHENSIVE OBSERVABLE COLLECTION
     // ============================================================
-
-    /**
-     * Collect a single measurement of all thermodynamic observables
-     * Returns: (energy, sublattice_magnetizations)
-     */
-    std::pair<double, vector<SpinVector>> measure_observables() const {
-        double E = total_energy(spins);
-        vector<SpinVector> M_sub = magnetization_sublattice();
-        return {E, M_sub};
-    }
 
     /**
      * Compute comprehensive thermodynamic observables with binning error analysis
@@ -2054,15 +1929,6 @@ public:
                                               size_t overrelaxation_rate,
                                               double acceptance_rate,
                                               double swap_acceptance_rate) const;
-
-    /**
-     * Save aggregated heat capacity data from all temperatures to HDF5 format
-     * Called by rank 0 to save temperature-dependent thermodynamic data
-     */
-    void save_heat_capacity_hdf5(const string& out_dir,
-                                  const vector<double>& temperatures,
-                                  const vector<double>& heat_capacity,
-                                  const vector<double>& dHeat) const;
 
     // ============================================================
     // MONTE CARLO METHODS
@@ -2439,20 +2305,6 @@ public:
     void overrelaxation_sweep(double T) {
         if (use_parallel_sweeps()) overrelaxation_parallel(T);
         else overrelaxation(T);
-    }
-
-    /**
-     * Gaussian move around current spin
-     *
-     * Backwards-compatible API. Internally allocates a temporary, so prefer
-     * `metropolis()` (which has the inlined zero-allocation path) for hot
-     * loops. Kept for callers in tests / external utilities.
-     */
-    SpinVector gaussian_spin_move(const SpinVector& current_spin, double sigma) {
-        SpinVector new_spin = current_spin + gen_random_spin(spin_length) * sigma;
-        double norm = new_spin.norm();
-        if (norm < 1e-10) return current_spin;
-        return new_spin * (spin_length / norm);
     }
 
     /**
@@ -3069,194 +2921,6 @@ public:
      */
     void relax_twist_angles(size_t n_passes = 4, double tol = 1e-10);
     
-    /**
-     * Extract axis-angle representation from rotation matrix
-     * Uses the formula: angle = arccos((trace(R) - 1) / 2)
-     * Axis is extracted from the antisymmetric part of R
-     */
-    static void extract_axis_angle_from_rotation(const SpinMatrix& R, SpinVector& axis, double& angle) {
-        if (R.rows() != 3 || R.cols() != 3) {
-            axis = SpinVector::Zero(R.rows());
-            if (axis.size() >= 3) axis(2) = 1.0;
-            angle = 0.0;
-            return;
-        }
-        
-        double trace = R(0, 0) + R(1, 1) + R(2, 2);
-        double cos_angle = (trace - 1.0) / 2.0;
-        cos_angle = std::clamp(cos_angle, -1.0, 1.0);
-        angle = std::acos(cos_angle);
-        
-        // Handle special cases
-        if (std::abs(angle) < 1e-10) {
-            // Identity rotation
-            axis = SpinVector::Zero(3);
-            axis(2) = 1.0;
-            angle = 0.0;
-            return;
-        }
-        
-        if (std::abs(angle - M_PI) < 1e-10) {
-            // 180 degree rotation - extract axis from diagonal
-            axis = SpinVector::Zero(3);
-            axis(0) = std::sqrt(std::max(0.0, (R(0, 0) + 1.0) / 2.0));
-            axis(1) = std::sqrt(std::max(0.0, (R(1, 1) + 1.0) / 2.0));
-            axis(2) = std::sqrt(std::max(0.0, (R(2, 2) + 1.0) / 2.0));
-            // Determine signs from off-diagonal elements
-            if (R(0, 1) < 0) axis(1) = -axis(1);
-            if (R(0, 2) < 0) axis(2) = -axis(2);
-            return;
-        }
-        
-        // General case: extract axis from antisymmetric part
-        double sin_angle = std::sin(angle);
-        axis = SpinVector::Zero(3);
-        axis(0) = (R(2, 1) - R(1, 2)) / (2.0 * sin_angle);
-        axis(1) = (R(0, 2) - R(2, 0)) / (2.0 * sin_angle);
-        axis(2) = (R(1, 0) - R(0, 1)) / (2.0 * sin_angle);
-        
-        // Normalize (should already be unit, but ensure numerical stability)
-        double norm = axis.norm();
-        if (norm > 1e-10) {
-            axis /= norm;
-        } else {
-            axis(2) = 1.0;
-        }
-    }
-
-    
-    // ============================================================
-    // SIMULATED ANNEALING AUTO-TUNING
-    // ============================================================
-
-    /**
-     * Auto-tune simulated annealing parameters
-     */
-    SAParams tune_simulated_annealing(double Tmin_guess = 0.0,
-                                      double Tmax_guess = 0.0,
-                                      bool gaussian_move = false,
-                                      size_t overrelaxation_rate = 0,
-                                      size_t pilot_sweeps = 300,
-                                      double acc_hi_target = 0.7,
-                                      double acc_lo_target = 0.02) {
-        SAParams params;
-        
-        // Backup current state
-        SpinConfig spins_backup = spins;
-        
-        // Lambda: probe acceptance and autocorrelation at temperature T
-        auto probe_once = [&](double T, size_t sweeps, double base_interval,
-                             double& acc_out, double& tau_out) {
-            double sigma = 1000.0;
-            double acc_sum = 0.0;
-            vector<double> energies;
-            energies.reserve(sweeps / size_t(base_interval) + 1);
-            
-            for (size_t i = 0; i < sweeps; ++i) {
-                acc_sum += metropolis(T, gaussian_move, sigma);
-                
-                if (overrelaxation_rate > 0 && i % overrelaxation_rate == 0) {
-                    overrelaxation();
-                }
-                
-                if (i % size_t(base_interval) == 0) {
-                    energies.push_back(total_energy(spins));
-                }
-            }
-            
-            acc_out = acc_sum / double(sweeps);
-            
-            if (energies.size() > 10) {
-                auto acf = compute_autocorrelation(energies, size_t(base_interval));
-                tau_out = acf.tau_int;
-            } else {
-                tau_out = 1.0;
-            }
-        };
-        
-        // Calibrate T_start (high acceptance)
-        {
-            double T = (Tmax_guess > 0.0) ? Tmax_guess : 1.0;
-            double acc = 0.0, tau = 1.0;
-            
-            // Expand up if needed
-            for (size_t iter = 0; iter < 25; ++iter) {
-                probe_once(T, pilot_sweeps, 10, acc, tau);
-                params.probe_T.push_back(T);
-                params.probe_acc.push_back(acc);
-                params.probe_tau.push_back(tau);
-                
-                if (acc >= acc_hi_target) break;
-                T *= 2.0;
-            }
-            
-            // Binary search to center in target band
-            double Thigh = params.probe_T.back();
-            double Tlow = Thigh / 100.0;
-            for (size_t k = 0; k < 20; ++k) {
-                double Tmid = 0.5 * (Tlow + Thigh);
-                probe_once(Tmid, pilot_sweeps, 10, acc, tau);
-                params.probe_T.push_back(Tmid);
-                params.probe_acc.push_back(acc);
-                params.probe_tau.push_back(tau);
-                
-                if (acc > acc_hi_target) {
-                    Thigh = Tmid;
-                } else {
-                    Tlow = Tmid;
-                }
-            }
-            
-            params.T_start = Thigh;
-        }
-        
-        // Calibrate T_end (low acceptance, energy converged)
-        {
-            double T = (Tmin_guess > 0.0 && Tmin_guess < params.T_start) ? 
-                       Tmin_guess : params.T_start * 1e-3;
-            T = max(T, params.T_start * 1e-6);
-            
-            double acc = 1.0, tau = 1.0;
-            double cur = params.T_start;
-            
-            for (size_t iter = 0; iter < 40 && cur > T; ++iter) {
-                cur *= 0.5;
-                probe_once(cur, pilot_sweeps, 10, acc, tau);
-                params.probe_T.push_back(cur);
-                params.probe_acc.push_back(acc);
-                params.probe_tau.push_back(tau);
-                
-                if (acc < acc_lo_target) break;
-            }
-            
-            params.T_end = max(1e-12, min(cur, params.T_start / 1e3));
-        }
-        
-        // Choose sweeps_per_temp from autocorrelation time
-        double tau_max = 1.0;
-        for (double t : params.probe_tau) {
-            tau_max = std::max(tau_max, t);
-        }
-        params.sweeps_per_temp = std::max<size_t>(100, size_t(10.0 * tau_max));
-        
-        // Number of temperature steps
-        size_t K = std::max<size_t>(50, size_t(10.0 * std::sqrt(tau_max)));
-        K = std::min<size_t>(2000, K);
-        params.cooling_rate = std::pow(params.T_end / params.T_start, 1.0 / double(K));
-        params.cooling_rate = std::clamp(params.cooling_rate, 0.85, 0.995);
-        
-        // Restore original spins
-        spins = spins_backup;
-        
-        cout << "Auto-tuned SA parameters:" << endl;
-        cout << "  T_start = " << params.T_start << endl;
-        cout << "  T_end = " << params.T_end << endl;
-        cout << "  cooling_rate = " << params.cooling_rate << endl;
-        cout << "  sweeps_per_temp = " << params.sweeps_per_temp << endl;
-        
-        return params;
-    }
-
     // ============================================================
     // SIMULATED ANNEALING
     // ============================================================
@@ -3303,25 +2967,10 @@ public:
                                                    const vector<vector<SpinVector>>& sublattice_mags) const;
 
     /**
-     * Compute and save thermodynamic observables
-     */
-    void compute_and_save_observables(const vector<double>& energies,
-                                     const vector<SpinVector>& magnetizations,
-                                     double T, const string& out_dir);
-
-    /**
      * Save autocorrelation results
      */
     void save_autocorrelation_results(const string& out_dir, 
                                      const AutocorrelationResult& acf);
-
-    /**
-     * Cluster-based annealing (Wolff/SW)
-     */
-    void cluster_annealing(double T_start, double T_end, size_t n_anneal,
-                          size_t wolff_per_temp, bool use_sw = false,
-                          bool use_ghost_field = false, double cooling_rate = 0.9,
-                          string out_dir = "");
 
     // ============================================================
     // PARALLEL TEMPERING
@@ -3451,9 +3100,6 @@ public:
     void landau_lifshitz_flat(const double* state_flat, double* dsdt_flat, double t) const {
         landau_lifshitz_rhs(state_flat, dsdt_flat, t, active_drive);
     }
-
-    /** Drive field (spin frame) of the installed drive at a site. */
-    SpinVector drive_field_at_time(double t, size_t site_index) const;
 
     /**
      * Spin-frame polarisation of a field given per sublattice in the GLOBAL
@@ -3968,22 +3614,6 @@ public:
     }
 
     /**
-     * Set a specific spin
-     */
-    void set_spin(size_t site_index, const SpinVector& spin_in) {
-        if (site_index < lattice_size) {
-            spins[site_index] = spin_in;
-        }
-    }
-
-    /**
-     * Get a specific spin
-     */
-    const SpinVector& get_spin(size_t site_index) const {
-        return spins[site_index];
-    }
-
-    /**
      * Initialize with ferromagnetic configuration
      */
     void init_ferromagnetic(const SpinVector& direction) {
@@ -4017,22 +3647,6 @@ public:
      */
     void init_random() {
         for (size_t i = 0; i < lattice_size; ++i) random_state_into(spins[i].data());
-    }
-
-    /**
-     * Print lattice information
-     */
-    void print_info() const {
-        cout << "=== Lattice Information ===" << endl;
-        cout << "Dimensions: " << dim1 << " × " << dim2 << " × " << dim3 << endl;
-        cout << "Atoms per cell: " << N_atoms << endl;
-        cout << "Total sites: " << lattice_size << endl;
-        cout << "Spin dimension: " << spin_dim << endl;
-        cout << "Spin length: " << spin_length << endl;
-        cout << "Max bilinear neighbors per site: " << num_bi << endl;
-        cout << "Max trilinear interactions per site: " << num_tri << endl;
-        cout << "Current energy density: " << energy_density() << endl;
-        cout << "Current magnetization: |M| = " << magnetization_global().norm() << endl;
     }
 
     // ============================================================
@@ -4069,13 +3683,6 @@ private:
                             bool boundary_update = false,
                             size_t twist_sweep_count = 100,
                             size_t* twist_acc_ptr = nullptr);
-
-    /**
-     * Helper: Collect energy samples with regular MC sweeps
-     */
-    vector<double> collect_energy_samples(size_t n_samples, size_t interval,
-                                         double T, bool gaussian_move, double& sigma,
-                                         size_t overrelaxation_rate = 0);
 
     /**
      * Helper: Safely create directories if path is non-empty

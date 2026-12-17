@@ -435,42 +435,6 @@
         }
     }
 
-// ---- Lattice::compute_and_save_observables ----
-    void Lattice::compute_and_save_observables(const vector<double>& energies,
-                                     const vector<SpinVector>& magnetizations,
-                                     double T, const string& out_dir) {
-        // Mean energy
-        double E_mean = std::accumulate(energies.begin(), energies.end(), 0.0) / energies.size();
-        
-        // Energy variance
-        // Two-pass variance (E2 - E^2 cancels catastrophically for large N).
-        double var_E = 0.0;
-        for (double E : energies) var_E += (E - E_mean) * (E - E_mean);
-        var_E /= energies.size();
-        
-        // Specific heat
-        double C_V = var_E / (T * T * lattice_size);
-        
-        // Mean magnetization
-        SpinVector M_mean = SpinVector::Zero(spin_dim);
-        for (const auto& M : magnetizations) {
-            M_mean += M;
-        }
-        M_mean /= magnetizations.size();
-        
-        cout << "Observables:" << endl;
-        cout << "  <E>/N = " << E_mean / lattice_size << endl;
-        cout << "  C_V = " << C_V << endl;
-        cout << "  |<M>| = " << M_mean.norm() << endl;
-        
-        // Save to files
-        ofstream heat_file(out_dir + "/specific_heat.txt", std::ios::app);
-        heat_file << T << " " << C_V << " " << std::sqrt(var_E) / (T * T * lattice_size) << endl;
-        heat_file.close();
-        
-        save_observables(out_dir, energies, magnetizations);
-    }
-
 // ---- Lattice::save_autocorrelation_results ----
     void Lattice::save_autocorrelation_results(const string& out_dir, 
                                      const AutocorrelationResult& acf) {
@@ -484,38 +448,6 @@
             acf_file << lag << " " << acf.correlation_function[lag] << "\n";
         }
         acf_file.close();
-    }
-
-// ---- Lattice::cluster_annealing ----
-    void Lattice::cluster_annealing(double T_start, double T_end, size_t n_anneal,
-                          size_t wolff_per_temp, bool use_sw,
-                          bool use_ghost_field, double cooling_rate,
-                          string out_dir) {
-        if (!out_dir.empty()) {
-            std::filesystem::create_directories(out_dir);
-        }
-        
-        double T = T_start;
-        cout << "Cluster annealing: T=" << T_start << " → " << T_end << endl;
-        
-        while (T > T_end) {
-            for (size_t i = 0; i < n_anneal; ++i) {
-                if (use_sw) {
-                    swendsen_wang_sweep(T, use_ghost_field);
-                } else {
-                    wolff_sweep(T, wolff_per_temp, use_ghost_field);
-                }
-            }
-            
-            double E = energy_density();
-            cout << "T=" << T << ", E/N=" << E << endl;
-            
-            T *= cooling_rate;
-        }
-        
-        if (!out_dir.empty()) {
-            save_spin_config(out_dir + "/spins_T=" + std::to_string(T) + ".txt");
-        }
     }
 
 // ---- Lattice::perform_mc_sweeps ----
