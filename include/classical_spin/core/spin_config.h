@@ -548,33 +548,6 @@ inline vector<double> parse_vector(const string& str) {
     return vec;
 }
 
-// Legacy function for backwards compatibility
-inline array<double, 3> parse_vector3(const string& str) {
-    vector<double> v = parse_vector(str);
-    array<double, 3> vec = {0, 0, 0};
-    for (size_t i = 0; i < min(v.size(), size_t(3)); ++i) {
-        vec[i] = v[i];
-    }
-    return vec;
-}
-
-inline array<size_t, 3> parse_size_vector3(const string& str) {
-    array<size_t, 3> vec = {0, 0, 0};
-    string s = trim(str);
-    s.erase(std::remove(s.begin(), s.end(), '('), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ')'), s.end());
-    s.erase(std::remove(s.begin(), s.end(), '['), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ']'), s.end());
-    
-    stringstream ss(s);
-    string item;
-    int i = 0;
-    while (getline(ss, item, ',') && i < 3) {
-        vec[i++] = stoull(trim(item));
-    }
-    return vec;
-}
-
 /**
  * Parse a list of N-vectors from a comma-separated string (general dimension)
  * The dimension is inferred from the specified spin_dim parameter.
@@ -624,117 +597,6 @@ inline vector<vector<double>> parse_vectorN_list(const string& str, size_t spin_
 }
 
 /**
- * Parse a list of vectors from a comma-separated string (dimension auto-detected from total count)
- * If total values divisible by expected_dim, use that; otherwise treat all values as one vector.
- */
-inline vector<vector<double>> parse_vectorN_list_auto(const string& str, size_t expected_dim = 3) {
-    vector<vector<double>> result;
-    string s = trim(str);
-    // Remove parentheses and brackets
-    s.erase(std::remove(s.begin(), s.end(), '('), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ')'), s.end());
-    s.erase(std::remove(s.begin(), s.end(), '['), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ']'), s.end());
-    
-    // Parse all values
-    vector<double> values;
-    stringstream ss(s);
-    string item;
-    while (getline(ss, item, ',')) {
-        string trimmed = trim(item);
-        if (!trimmed.empty()) {
-            values.push_back(stod(trimmed));
-        }
-    }
-    
-    if (values.empty()) {
-        return result;
-    }
-    
-    // If divisible by expected_dim, group accordingly
-    if (values.size() % expected_dim == 0) {
-        for (size_t i = 0; i < values.size(); i += expected_dim) {
-            vector<double> vec(expected_dim);
-            for (size_t j = 0; j < expected_dim; ++j) {
-                vec[j] = values[i + j];
-            }
-            result.push_back(vec);
-        }
-    } else {
-        // Otherwise, treat the whole thing as a single vector
-        result.push_back(values);
-    }
-    
-    return result;
-}
-
-// Legacy function for backwards compatibility (parse_vector3_list)
-inline vector<array<double, 3>> parse_vector3_list(const string& str) {
-    auto vecs = parse_vectorN_list(str, 3);
-    vector<array<double, 3>> result;
-    for (const auto& v : vecs) {
-        array<double, 3> arr = {0, 0, 0};
-        for (size_t i = 0; i < min(v.size(), size_t(3)); ++i) {
-            arr[i] = v[i];
-        }
-        result.push_back(arr);
-    }
-    return result;
-}
-
-// Legacy function for backwards compatibility (parse_vector8_list)
-inline vector<array<double, 8>> parse_vector8_list(const string& str) {
-    auto vecs = parse_vectorN_list(str, 8);
-    vector<array<double, 8>> result;
-    for (const auto& v : vecs) {
-        array<double, 8> arr = {0, 0, 0, 0, 0, 0, 0, 0};
-        for (size_t i = 0; i < min(v.size(), size_t(8)); ++i) {
-            arr[i] = v[i];
-        }
-        result.push_back(arr);
-    }
-    return result;
-}
-
-inline vector<int> parse_int_list(const string& str) {
-    vector<int> result;
-    string s = trim(str);
-    
-    // Check for special "FULL" or "ALL" keyword (case-insensitive)
-    string s_upper = s;
-    std::transform(s_upper.begin(), s_upper.end(), s_upper.begin(), ::toupper);
-    if (s_upper == "FULL" || s_upper == "ALL") {
-        // Return sentinel value -1 to indicate all ranks should write
-        result.push_back(-1);
-        return result;
-    }
-    
-    s.erase(std::remove(s.begin(), s.end(), '['), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ']'), s.end());
-    
-    stringstream ss(s);
-    string item;
-    while (getline(ss, item, ',')) {
-        result.push_back(stoi(trim(item)));
-    }
-    return result;
-}
-
-inline vector<double> parse_double_list(const string& str) {
-    vector<double> result;
-    string s = trim(str);
-    s.erase(std::remove(s.begin(), s.end(), '['), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ']'), s.end());
-    
-    stringstream ss(s);
-    string item;
-    while (getline(ss, item, ',')) {
-        result.push_back(stod(trim(item)));
-    }
-    return result;
-}
-
-/**
  * Check if a rank should write based on ranks_to_write list
  * Returns true if:
  *   - ranks_to_write contains -1 (FULL mode, all ranks write)
@@ -747,25 +609,6 @@ inline bool should_rank_write(int rank, const vector<int>& ranks_to_write) {
     }
     // Check if rank is in the list
     return std::find(ranks_to_write.begin(), ranks_to_write.end(), rank) != ranks_to_write.end();
-}
-
-inline vector<string> parse_string_list(const string& str) {
-    vector<string> result;
-    string s = trim(str);
-    s.erase(std::remove(s.begin(), s.end(), '['), s.end());
-    s.erase(std::remove(s.begin(), s.end(), ']'), s.end());
-    
-    stringstream ss(s);
-    string item;
-    while (getline(ss, item, ',')) {
-        result.push_back(trim(item));
-    }
-    return result;
-}
-
-inline bool parse_bool(const string& str) {
-    string s = trim(str);
-    return (s == "true" || s == "True" || s == "TRUE" || s == "1" || s == "yes" || s == "Yes" || s == "YES");
 }
 
 // Implementation of config file parsing
