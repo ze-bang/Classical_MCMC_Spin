@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Classical_MCMC_Spin on the Alliance Canada / Rorqual software stack.
+# Build Classical_MCMC_Spin with the software stack of the Alliance clusters (StdEnv/2023).
 #
 # Usage (from anywhere):
 #   ./build_rorqual.sh
@@ -25,7 +25,7 @@ for arg in "$@"; do
   esac
 done
 
-# StdEnv/2023 typical stack on Rorqual: compiler, MPI, and deps for CMake find_package
+# StdEnv/2023 stack of the Alliance clusters: compiler, MPI, and deps for CMake find_package
 module load StdEnv/2023
 module load cmake eigen boost hdf5-mpi
 
