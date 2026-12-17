@@ -979,6 +979,9 @@ vector<string> SpinConfig::validation_errors() const {
     const SimulationType run = sweep ? sweep_base_simulation : simulation;
     if (sweep && run == SimulationType::PARAMETER_SWEEP)
         fail("sweep_base_simulation cannot be parameter_sweep");
+    else if (run == SimulationType::KINETIC_BARRIER_ANALYSIS)
+        fail("simulation_mode = kinetic_barrier (also gneb, barrier_analysis) was removed: no system ever ran it, "
+             "and its unused GNEB module was deleted after tag pre-prune-2026-12");
     else if (!simulation_supported(system, run))
         fail("simulation '" + simulation_name(run) + "' is not supported for system '" +
              system_type_to_string(system) + "'" +

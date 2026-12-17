@@ -332,8 +332,6 @@ set(CLASSICAL_SPIN_HEADERS
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/io/json_lite.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/unitcell.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/unitcell_builders.h
-    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/gneb.h
-    ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/core/gneb_math.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/lattice.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/mixed_lattice.h
     ${CLASSICAL_SPIN_INCLUDE_DIR}/classical_spin/lattice/phonon_lattice.h
@@ -362,7 +360,6 @@ set(CORE_SOURCES
     src/core/wigner_start.cpp
     src/core/phonon_lattice.cpp
     src/core/phonon_config.cpp
-    src/core/gneb.cpp
     # Per-concern TUs split out of the `lattice.h` / `mixed_lattice.h`
     # god-object headers. Each one hosts a topical slice of the class so
     # the header stays slim and the slices build in parallel.

@@ -552,8 +552,8 @@ void test_config() {
           "model_file with another system is refused");
     check(errors("system = custom\n").find("system = spin_model") != std::string::npos,
           "system = custom points to system = spin_model");
-    check(errors(base + "simulation_mode = kinetic_barrier\n").find("not supported") != std::string::npos,
-          "kinetic_barrier (spin-phonon only) is not offered");
+    check(errors(base + "simulation_mode = kinetic_barrier\n").find("was removed") != std::string::npos,
+          "kinetic_barrier is refused as removed");
     // run_info.txt round trip: the written configuration validates again.
     SpinConfig r = SpinConfig::from_string(base + "simulation_mode = parallel_tempering\n", "t", false);
     std::ostringstream os;

@@ -41,7 +41,7 @@ enum class SimulationType {
     TWOD_COHERENT_SPECTROSCOPY,  // 2DCS / pump-probe spectroscopy
     PARAMETER_SWEEP,             // Sweep over any Hamiltonian parameter
     POPULATION_ANNEALING,        // Annealing of a replica population with Boltzmann resampling
-    KINETIC_BARRIER_ANALYSIS,    // GNEB-based kinetic barrier evolution during phonon driving
+    KINETIC_BARRIER_ANALYSIS,    // removed mode (GNEB barriers): its names are refused by validation_errors()
     CUSTOM
 };
 

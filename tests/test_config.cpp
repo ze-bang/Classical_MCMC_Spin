@@ -172,7 +172,8 @@ void test_validation() {
     check(has_error(with("system = ncto\nsimulation_mode = 2dcs\ntau_step = -5"), "points away"),
           "2DCS (NCTO): wrong-sign tau_step rejected");
     check(has_error(with("system = ncto\nsimulation_mode = PT"), "not supported"), "NCTO + PT rejected up front");
-    check(has_error(with("simulation_mode = gneb"), "not supported"), "kinetic_barrier mode rejected (never ran)");
+    check(has_error(with("simulation_mode = gneb"), "kinetic_barrier (also gneb, barrier_analysis) was removed"),
+          "kinetic_barrier mode refused as removed");
     check(has_error(with("system = custom"), "custom"), "system = custom rejected");
     check(has_error(with("simulation_mode = parameter_sweep"), "sweep_parameters"), "sweep without parameters");
     check(has_error(with("simulation_mode = parameter_sweep\nsweep_parameter = system\nsweep_start = 0\n"
