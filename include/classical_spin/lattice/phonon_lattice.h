@@ -349,19 +349,10 @@ struct SpinPhononCouplingParams {
         return classical_spin::kitaev::make_Jz_local(J, K, Gamma, Gammap);
     }
 
-    // Bond-dependent exchange matrices in the spin storage frame.
-    SpinMatrix get_Jx() const { return to_storage_frame(get_Jx_local()); }
-    SpinMatrix get_Jy() const { return to_storage_frame(get_Jy_local()); }
-    SpinMatrix get_Jz() const { return to_storage_frame(get_Jz_local()); }
     /// Storage-frame exchange of NN bond type γ ∈ {0, 1, 2}.
     Eigen::Matrix3d nn_exchange(int bond_type) const {
         return to_storage_frame(classical_spin::kitaev::make_J_local(bond_type, J, K, Gamma, Gammap));
     }
-
-    // J2 / J3 are isotropic Heisenberg → invariant under rotation.
-    SpinMatrix get_J3_matrix()   const { return classical_spin::kitaev::heisenberg_matrix(J3);   }
-    SpinMatrix get_J2_A_matrix() const { return classical_spin::kitaev::heisenberg_matrix(J2_A); }
-    SpinMatrix get_J2_B_matrix() const { return classical_spin::kitaev::heisenberg_matrix(J2_B); }
 };
 
 /**
@@ -804,13 +795,6 @@ public:
      */
     void apply_nn_exchange_channel_disorder_from_file(const string& filename);
 
-    /**
-     * Set external field for a specific site (consistent with Lattice)
-     */
-    void set_uniform_field(const Eigen::Vector3d& B) {
-        set_field(B);
-    }
-
     // ============================================================
     // INITIALIZATION
     // ============================================================
@@ -827,15 +811,6 @@ public:
      */
     SpinVector gen_random_spin(float spin_l) {
         return SpinVector(random_unit_vector() * double(spin_l));
-    }
-
-    /**
-     * Symmetric small-angle move around the current spin: S + σ û (û uniform on S²),
-     * renormalised. The proposal density depends only on the angle to S, so it is
-     * symmetric and needs no Hastings factor.
-     */
-    SpinVector gaussian_spin_move(const SpinVector& current_spin, double sigma) {
-        return SpinVector(gaussian_move3(Eigen::Vector3d(current_spin), sigma));
     }
 
     /**
@@ -880,29 +855,6 @@ public:
      * the same undisplaced lattice. Frozen strains keep their prescribed values.
      */
     void reset_lattice_sector();
-
-    /**
-     * Set a specific spin (consistent with Lattice)
-     */
-    void set_spin(size_t site_index, const SpinVector& spin_in) {
-        spins[site_index] = spin_in;
-    }
-
-    /**
-     * Get a specific spin (consistent with Lattice)
-     */
-    const SpinVector& get_spin(size_t site_index) const {
-        return spins[site_index];
-    }
-
-    /**
-     * Print lattice info (consistent with Lattice)
-     */
-    void print_info() const {
-        cout << "PhononLattice: " << dim1 << "x" << dim2 << "x" << dim3
-             << ", N_atoms=" << N_atoms << ", lattice_size=" << lattice_size
-             << ", spin_dim=" << spin_dim << ", spin_length=" << spin_length << endl;
-    }
 
     /**
      * Reseed the private Monte Carlo / noise engine from (master, stream) through
@@ -1019,7 +971,6 @@ public:
     void further_correlations(double Cj2[2][3], double Cj3[3]) const;
     double further_bond_modulation(const Coords& c, double c2, double s2, int which, int sub) const;
     double further_bond_modulation_deriv(const Coords& c, double c2, double s2, int which, int sub, size_t m, int comp) const;
-    double further_neighbour_modulation_energy(const Coords& c) const;
     /// Effective ring exchange J7 + Σ_E λ_J7|Q|² + Σ_A1 λ_J7 Q (+ frozen strains), at scale 1.
     double effective_J7(const Coords& c) const;
     double effective_J7() const;
@@ -1164,7 +1115,6 @@ public:
 
     // Legacy aliases for backward compatibility
     ODEState to_state() const { return spins_to_state(); }
-    void from_state(const ODEState& state) { state_to_spins(state); }
 
     // Replica exchange: the whole lattice sector travels with the spins, so the
     // exchanged total energies are those of the exchanged states (mc::has_extra_dof).
@@ -1242,56 +1192,6 @@ public:
         }
         ordering_pattern = pattern;
         has_ordering_pattern = true;
-    }
-
-    /**
-     * Compute custom order parameter based on the ordering pattern
-     * Projects current spin configuration onto the initial ordering pattern
-     * O = Σ S_i · S_i^(0) / N
-     * where S_i^(0) is the initial ordering pattern
-     */
-    double custom_order_parameter() const {
-        if (!has_ordering_pattern) {
-            return 0.0;
-        }
-        double O = 0.0;
-        for (size_t i = 0; i < lattice_size; ++i) {
-            O += spins[i].dot(ordering_pattern[i]);
-        }
-        return O / lattice_size;
-    }
-
-    /**
-     * Compute custom magnetization projected onto ordering pattern (per sublattice)
-     * Returns vector of order parameters: [O_total, O_A, O_B]
-     * where O_A = Σ_{i∈A} S_i · S_i^(0) / N_A and similarly for O_B
-     */
-    Eigen::Vector3d custom_order_parameter_sublattice() const {
-        if (!has_ordering_pattern) {
-            return Eigen::Vector3d::Zero();
-        }
-        double O_total = 0.0;
-        double O_A = 0.0;
-        double O_B = 0.0;
-        size_t N_A = 0, N_B = 0;
-
-        for (size_t i = 0; i < lattice_size; ++i) {
-            double proj = spins[i].dot(ordering_pattern[i]);
-            O_total += proj;
-            if (i % N_atoms == 0) {
-                O_A += proj;
-                N_A++;
-            } else {
-                O_B += proj;
-                N_B++;
-            }
-        }
-
-        Eigen::Vector3d result;
-        result << O_total / lattice_size,
-                  (N_A > 0) ? O_A / N_A : 0.0,
-                  (N_B > 0) ? O_B / N_B : 0.0;
-        return result;
     }
 
     /// |ε| for the E1 zone-center coordinate.
@@ -1435,12 +1335,6 @@ public:
     double local_sweep(double T, bool gaussian_move = false, double sigma = 60.0) {
         return local_update == LocalUpdate::HeatBath ? heat_bath(T)
                                                      : metropolis(T, gaussian_move, sigma);
-    }
-
-    // Legacy alias
-    size_t metropolis_sweep(double T) {
-        double rate = metropolis(T);
-        return static_cast<size_t>(rate * lattice_size);
     }
 
     /**
@@ -1771,14 +1665,6 @@ public:
             Sq_z += spins[i](2) * exp_factor;
         }
         return (std::norm(Sq_x) + std::norm(Sq_y) + std::norm(Sq_z)) / lattice_size;
-    }
-
-    /**
-     * Measure observables: returns (total_energy, sublattice_magnetizations)
-     * (consistent with Lattice)
-     */
-    std::pair<double, vector<SpinVector>> measure_observables() const {
-        return {total_energy(), magnetization_sublattice()};
     }
 
     // ============================================================

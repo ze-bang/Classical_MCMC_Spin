@@ -1185,19 +1185,6 @@ double PhononLattice::further_bond_modulation_deriv(const Coords& c, double c2, 
     return 0.0;
 }
 
-double PhononLattice::further_neighbour_modulation_energy(const Coords& c) const {
-    if (!has_further_modulation) return 0.0;
-    double Cj2[2][3], Cj3[3];
-    further_correlations(Cj2, Cj3);
-    double E = 0.0;
-    for (int s = 0; s < 2; ++s)
-        for (int k = 0; k < n_j2_cls; ++k)
-            E += further_bond_modulation(c, j2_cs[k].first, j2_cs[k].second, 2, s) * Cj2[s][k];
-    for (int k = 0; k < n_j3_cls; ++k)
-        E += further_bond_modulation(c, j3_cs[k].first, j3_cs[k].second, 3, 0) * Cj3[k];
-    return E;
-}
-
 double PhononLattice::effective_J7(const Coords& c) const {
     double J7 = spin_phonon_params.J7;
     for (size_t m = 0; m < modes.size(); ++m) {
