@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Export the D3-covariant nearest-neighbour magnetoelastic tensors of the NCTO honeycomb
-layer to a C++ header (ClassicalSpin_Cpp/include/classical_spin/lattice/ncto_me_tensors.h).
+layer to a C++ header (Classical_MCMC_Spin/include/classical_spin/lattice/ncto_me_tensors.h).
 
 Frame: Kitaev (cubic) spin frame; n = (1,1,1)/sqrt3 is the layer normal; e_x is the
 A->B direction of the x bond; e_y = n x e_x.  Bond gamma's directed vector d_gamma is

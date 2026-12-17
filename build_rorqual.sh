@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build ClassicalSpin_Cpp on the Alliance Canada / Rorqual software stack.
+# Build Classical_MCMC_Spin on the Alliance Canada / Rorqual software stack.
 #
 # Usage (from anywhere):
 #   ./build_rorqual.sh

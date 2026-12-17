@@ -1,7 +1,7 @@
 """
 HDF5 Reader for Pyrochlore Molecular Dynamics and 2D Coherent Spectroscopy Results
 
-This module reads simulation outputs from the ClassicalSpin_Cpp package stored in HDF5 format.
+This module reads simulation outputs from the Classical_MCMC_Spin package stored in HDF5 format.
 Mirrors the functionality of the old reader_pyrochlore.py but works with the new HDF5 outputs
 as specified in hdf5_io.h and mixed_lattice.h.
 
@@ -26,7 +26,7 @@ HDF5 File Structures:
    /reference/
    /tau_scan/
 
-Author: Auto-generated for ClassicalSpin_Cpp
+Author: Auto-generated for Classical_MCMC_Spin
 """
 
 import argparse

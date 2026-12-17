@@ -3,9 +3,9 @@ cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 option(ENABLE_CUDA "Enable CUDA support" OFF)
 
 if(ENABLE_CUDA)
-    project(ClassicalSpin_Cpp LANGUAGES CXX CUDA)
+    project(Classical_MCMC_Spin LANGUAGES CXX CUDA)
 else()
-    project(ClassicalSpin_Cpp LANGUAGES CXX)
+    project(Classical_MCMC_Spin LANGUAGES CXX)
 endif()
 
 # Build options
@@ -807,7 +807,7 @@ endif()
 # BUILD SUMMARY
 # ============================================================================
 
-message(STATUS "================ ClassicalSpin_Cpp Build =================")
+message(STATUS "=============== Classical_MCMC_Spin Build ===============")
 message(STATUS "Build Type: ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ Standard: ${CMAKE_CXX_STANDARD}")
 if(ENABLE_CUDA)
