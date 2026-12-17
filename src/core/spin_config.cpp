@@ -192,8 +192,6 @@ struct KeySpec {
     vector<string> aliases;   // also accepted on input
     Setter set;
     Getter get;
-    string deprecated;        // non-empty: warning shown when an alias in `deprecated_aliases` is used
-    vector<string> deprecated_aliases;
     string no_effect;         // non-empty: the key is accepted but not used (warning shown)
 };
 
@@ -276,7 +274,6 @@ vector<KeySpec> build_typed_key_table() {
     {
         KeySpec k;
         k.name = "system";
-        k.aliases = {"system_type"};
         k.set = [](C& c, const string&, const string& v) { c.system = parse_system(v); };
         k.get = [](const C& c) { return system_type_to_string(c.system); };
         add(k);
@@ -317,7 +314,7 @@ vector<KeySpec> build_typed_key_table() {
     add(unused(field("initial_step_size", &C::initial_step_size),
                "the Gaussian proposal width is adapted during equilibration"));
     add(field("use_twist_boundary", &C::use_twist_boundary, {"tbc"}));
-    add(field("twist_sweep_count", &C::twist_sweep_count, {"tbc_sweeps"}));
+    add(field("twist_sweep_count", &C::twist_sweep_count));
     add(field("allow_unknown_keys", &C::allow_unknown_keys));
 
     // --- Temperatures / annealing ----------------------------------------
@@ -365,18 +362,7 @@ vector<KeySpec> build_typed_key_table() {
     // --- Parallel tempering -----------------------------------------------
     add(unused(field("num_replicas", &C::num_replicas),
                "parallel tempering runs one replica per MPI rank (pt_ranks_per_point in sweeps)"));
-    {
-        KeySpec k = field("pt_exchange_frequency", &C::pt_exchange_frequency, {"pt_sweeps_per_exchange"});
-        // pt_sweeps_per_exchange was parsed but never read; it is now an alias.
-        auto plain = k.set;
-        k.set = [plain](C& c, const string& key, const string& v) {
-            plain(c, key, v);
-            c.pt_sweeps_per_exchange = c.pt_exchange_frequency;
-        };
-        k.deprecated = "use pt_exchange_frequency";
-        k.deprecated_aliases = {"pt_sweeps_per_exchange"};
-        add(k);
-    }
+    add(field("pt_exchange_frequency", &C::pt_exchange_frequency));
     add(field("pt_equilibration_steps", &C::pt_equilibration_steps));
     add(field("pt_measurement_steps", &C::pt_measurement_steps));
     // --- Population annealing ---------------------------------------------
@@ -660,6 +646,17 @@ size_t edit_distance(const string& a, const string& b) {
     return prev[b.size()];
 }
 
+// Former alias names, removed from the interface: a file that still sets one is refused by name, also
+// with allow_unknown_keys = true (where it would otherwise be kept as a Hamiltonian parameter).
+const map<string, string>& removed_key_replacements() {
+    static const map<string, string> m = {
+        {"pt_sweeps_per_exchange", "pt_exchange_frequency"},
+        {"system_type", "system"},
+        {"tbc_sweeps", "twist_sweep_count"},
+    };
+    return m;
+}
+
 string unknown_key_message(const string& key) {
     string msg = "unknown key '" + key + "'";
     const string s = SpinConfig::suggest_key(key);
@@ -711,6 +708,9 @@ vector<string> SpinConfig::typed_keys() {
 
 bool SpinConfig::set(const string& key_in, const string& value) {
     const string key = trim(key_in);
+    const auto removed = removed_key_replacements().find(key);
+    if (removed != removed_key_replacements().end())
+        throw invalid_argument("key '" + key + "' was removed; use '" + removed->second + "'");
     const auto& index = typed_key_index();
     const auto it = index.find(key);
     if (it != index.end()) {
@@ -796,11 +796,6 @@ SpinConfig SpinConfig::from_string(const string& text, const string& source, boo
             if (config.set(key, value)) {
                 if (idx != typed_key_index().end()) {
                     const KeySpec& spec = typed_key_table()[idx->second];
-                    const bool deprecated = std::find(spec.deprecated_aliases.begin(), spec.deprecated_aliases.end(),
-                                                      key) != spec.deprecated_aliases.end();
-                    if (deprecated && verbose)
-                        cerr << "Warning: " << source << ":" << line_num << ": '" << key << "' is deprecated; "
-                             << spec.deprecated << endl;
                     if (!spec.no_effect.empty() && verbose)
                         cerr << "Warning: " << source << ":" << line_num << ": '" << key << "' has no effect ("
                              << spec.no_effect << ")" << endl;

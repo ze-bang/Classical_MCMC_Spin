@@ -90,15 +90,17 @@ void test_unknown_keys_and_registry() {
 
 void test_set_and_aliases() {
     SpinConfig c = parse("dt = 0.02\ntemperature_start = 7\nh = 0.3\ntbc = true\nintegrator = rk4\n"
-                         "gpu = false\nsystem_type = pyrochlore\nsimulation = molecular_dynamics\n");
+                         "gpu = false\nsimulation = molecular_dynamics\n");
     check(c.md_timestep == 0.02 && c.T_start == 7 && c.field_strength == 0.3 && c.use_twist_boundary &&
-              c.md_integrator == "rk4" && c.system == SystemType::PYROCHLORE &&
-              c.simulation == SimulationType::MOLECULAR_DYNAMICS,
-          "aliases (dt, temperature_start, h, tbc, integrator, system_type, simulation)");
+              c.md_integrator == "rk4" && c.simulation == SimulationType::MOLECULAR_DYNAMICS,
+          "aliases (dt, temperature_start, h, tbc, integrator, simulation)");
     check(c.was_set("md_timestep") && c.was_set("T_start") && !c.was_set("T_end"),
           "was_set uses canonical names for aliases");
-    c = parse("pt_sweeps_per_exchange = 7");
-    check(c.pt_exchange_frequency == 7, "deprecated pt_sweeps_per_exchange is an alias of pt_exchange_frequency");
+    for (const char* removed : {"system_type", "tbc_sweeps", "pt_sweeps_per_exchange"}) {
+        const std::string key(removed);
+        check(throws([&] { parse("allow_unknown_keys = true\n" + key + " = 7\n"); }, "'" + key + "' was removed"),
+              "removed key " + key + " is refused by name, also with allow_unknown_keys");
+    }
 
     SpinConfig s;
     check(!s.set("pump_amplitud", "1"), "set() returns false for an unknown key");

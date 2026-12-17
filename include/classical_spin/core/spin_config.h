@@ -162,7 +162,6 @@ struct SpinConfig {
     
     // Parallel tempering parameters
     size_t num_replicas = 8;
-    size_t pt_sweeps_per_exchange = 10;  // deprecated alias of pt_exchange_frequency (was never read)
     size_t pt_exchange_frequency = 50;   // MC steps between DEO exchange rounds (1-10 is usually best)
     size_t pt_equilibration_steps = 0;   // MC steps before measuring (0 = annealing_steps)
     size_t pt_measurement_steps = 0;     // MC steps while measuring (0 = annealing_steps)
@@ -368,8 +367,9 @@ struct SpinConfig {
      * Parse a configuration file (`key = value` or `key: value` lines, `#`
      * comments). Every line goes through set(). Unknown keys are an error
      * naming file, line and the nearest known key, unless allow_unknown_keys
-     * is set. Throws std::runtime_error. `verbose` prints warnings
-     * (deprecated keys, duplicates); MPI callers pass rank == 0.
+     * is set; removed key names are an error in any case. Throws
+     * std::runtime_error. `verbose` prints warnings (keys without effect,
+     * duplicates); MPI callers pass rank == 0.
      */
     static SpinConfig from_file(const string& filename, bool verbose = true);
 
