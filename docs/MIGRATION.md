@@ -7,6 +7,7 @@ grouped by subsystem.
 
 ## Contents
 
+- [Release 2026-12: removed keys and modes](#release-2026-12-removed-keys-and-modes)
 - [Monte Carlo and annealing](#monte-carlo-and-annealing)
   - [Specific heat: Var(E)/(N T²)](#specific-heat-varen-t²)
   - [Random numbers and seeding](#random-numbers-and-seeding)
@@ -65,6 +66,24 @@ grouped by subsystem.
   - [GPU integrators: correct RKF7(8), real error control, strict method names (untested: no CUDA toolchain)](#gpu-integrators-correct-rkf78-real-error-control-strict-method-names-untested-no-cuda-toolchain)
   - [GPU device selection and handle lifetime (untested: no CUDA toolchain)](#gpu-device-selection-and-handle-lifetime-untested-no-cuda-toolchain)
   - [Build options: portable flags, sanitizers, warnings, imported targets](#build-options-portable-flags-sanitizers-warnings-imported-targets)
+
+## Release 2026-12: removed keys and modes
+
+Old names that stood beside their replacements are gone (the last commit that
+accepts them is tag `pre-prune-2026-12`). A parameter file that still sets one
+is refused with an error that names the replacement, also with
+`allow_unknown_keys = true`. Rename the key; the value means the same.
+
+| Removed key | Use instead |
+|---|---|
+| `pt_sweeps_per_exchange` | `pt_exchange_frequency` |
+| `system_type` | `system` |
+| `tbc_sweeps` | `twist_sweep_count` |
+
+`simulation_mode = kinetic_barrier` (also spelled `gneb` or `barrier_analysis`)
+was refused for every system and never ran; its unused geodesic nudged-elastic-band
+module was deleted. The mode names are still recognised and refused with a
+message saying the mode was removed. There is no replacement in this code.
 
 ## Monte Carlo and annealing
 
@@ -202,8 +221,9 @@ because the old outputs were wrong):
 New config keys: `pt_equilibration_steps`, `pt_measurement_steps` (0 = use
 `annealing_steps`, the previous behaviour for both), `pt_optimization_tolerance`
 (relative ladder movement that ends tuning; replaces the hard-coded 0.05).
-`pt_sweeps_per_exchange`, which was parsed but never read, is now a deprecated
-alias of `pt_exchange_frequency`.
+`pt_sweeps_per_exchange`, which was parsed but never read, became an alias of
+`pt_exchange_frequency`; it was removed in the 2026-12 release (see
+[Release 2026-12](#release-2026-12-removed-keys-and-modes)).
 
 Outputs per trial directory: `pt_summary.txt` (new, plain text) and
 `parallel_tempering_aggregated.h5` (keeps `/temperature_scan/temperature`,
