@@ -33,7 +33,7 @@
 
 \title{Why Modern Classical Monte Carlo Codes Are Fast\\
        \large A Pedagogical Tour of the Ingredients,\\
-              with Worked Examples From \texttt{ClassicalSpin\_Cpp}}
+              with Worked Examples From \texttt{Classical\_MCMC\_Spin}}
 \author{}
 \date{April 2026}
 
@@ -47,7 +47,7 @@ prior computer-science background, of why modern classical-spin Monte Carlo
 (MC) codes can run \emph{thousands of times faster} than a naive textbook
 implementation while computing exactly the same physical answer.  The text
 is organized around the optimization pass that brought
-\texttt{ClassicalSpin\_Cpp} up to par with state-of-the-art (SOTA) atomistic
+\texttt{Classical\_MCMC\_Spin} up to par with state-of-the-art (SOTA) atomistic
 spin codes such as \textsc{Vampire} and \textsc{UppASD}.  Each ingredient is
 introduced from physical first principles, the underlying computer-science
 concept is explained in plain language, and a measured benchmark number
@@ -333,7 +333,7 @@ spins[i*spin_dim + 2]   // z
 \end{lstlisting}
 Now spin $i$ and spin $i{+}1$ live on the same cache line (or at most
 two), and iterating over them prefetches the data automatically.  In
-\texttt{ClassicalSpin\_Cpp} this is what \texttt{site\_energy\_diff\_flat()}
+\texttt{Classical\_MCMC\_Spin} this is what \texttt{site\_energy\_diff\_flat()}
 does internally: it reads spins via raw \texttt{double*} pointers
 instead of \texttt{Eigen::VectorXd} temporaries.  The change alone is
 typically a $2$--$4 \times$ speedup on local-update kernels.
@@ -1039,7 +1039,7 @@ compiler can inline and vectorize across translation units.
 \label{sec:openmp-layers}
 
 There are two distinct ways to use OpenMP threads in this codebase, and
-\texttt{ClassicalSpin\_Cpp} does \emph{both}.
+\texttt{Classical\_MCMC\_Spin} does \emph{both}.
 
 \paragraph{Across replicas.}
 For parallel tempering, each \emph{replica} runs an independent sweep at
@@ -2120,7 +2120,7 @@ with.
         thread ($\mathbf{2.8\times}$).
 \end{enumerate}
 
-\texttt{ClassicalSpin\_Cpp} now ticks all twenty, including
+\texttt{Classical\_MCMC\_Spin} now ticks all twenty, including
 item~3 (the Structure-of-Arrays bilinear table, see
 Section~\ref{sec:soa}), the Marsaglia sphere sampler
 (Section~\ref{sec:marsaglia}, including its mixed/strain
@@ -2292,7 +2292,7 @@ updates/sec on a single 16-core socket
 ($T_1 \approx 0.25$~s, $S(16) \approx 6.6$, throughput $\approx
 6.6 \times 1.6 \times 10^{7}\,\text{u/s}$); the overrelaxation kernel
 reaches $\sim 2.0 \times 10^{8}$ updates/sec.  This puts a
-single-node \texttt{ClassicalSpin\_Cpp} run squarely in the
+single-node \texttt{Classical\_MCMC\_Spin} run squarely in the
 upper end of the Vampire/UppASD per-node throughput range, before
 any explicit SIMD intrinsics work.
 
