@@ -618,31 +618,6 @@ add_optimized_executable(test_pulse_chunking_alignment src/apps/test_pulse_chunk
 # HDF5 parallel-tempering writer smoke test (no MPI / GPU needed)
 add_optimized_executable(test_hdf5_pt src/test_hdf5_pt.cpp)
 
-# Monte-Carlo kernel micro-benchmark (sweeps/sec for each MC algorithm on
-# a few canonical models). Intentionally single-rank — meant for measuring
-# the local-update kernels in isolation.
-add_optimized_executable(bench_mc src/apps/bench_mc.cpp)
-
-# MixedLattice (TmFeO3, every production coupling class) single-thread sweep
-# timings: Metropolis (uniform / Gaussian / interleaved), overrelaxation,
-# heat bath, T = 0 descent, total energy.
-add_optimized_executable(bench_mixed_mc src/apps/bench_mixed_mc.cpp)
-
-# Molecular-dynamics RHS micro-benchmark (RHS-calls/sec for each LLG /
-# spin-strain ODE kernel on a few canonical models). Same intent as
-# bench_mc but for the time-evolution side of the library.
-add_optimized_executable(bench_md src/apps/bench_md.cpp)
-
-# PhononLattice (NCTO spin-phonon) hot-path micro-benchmark: coupled RHS,
-# Metropolis / overrelaxation sweeps, local field, total energy.
-add_optimized_executable(bench_phonon src/apps/bench_phonon.cpp)
-
-# Integrator-level micro-benchmark for Ingredient XVIII (pump-probe
-# default tolerance relaxation + rk54 dispatch fix). Times
-# single_pulse_drive() on a small TmFeO3 mixed lattice across method
-# and tolerance combinations and prints speedup ratios.
-add_optimized_executable(bench_integrators src/apps/bench_integrators.cpp)
-
 # CPU-vs-GPU equivalence test for the in-house gpu::ode integrator module
 # on the FULLY COUPLED SU(2)/SU(3) TmFeO3 mixed lattice (Fe<->Tm mixed
 # bilinear chi + mixed trilinear W coupling). Drives a single pulse and
