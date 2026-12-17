@@ -27,7 +27,7 @@ enum class SystemType {
     TMFEO3_FE,                // TmFeO3 Fe-only (SU2 only, no Tm)
     TMFEO3_TM,                // TmFeO3 Tm-only (SU3 only, no Fe)
     NCTO,                     // NCTO spin-phonon coupled honeycomb
-    TRIANGULAR_ANISOTROPIC,   // NMAO triangular: Jzz, Jpm, Jpmpm, Jzpm (YbMgGaO4-type)
+    TRIANGULAR_ANISOTROPIC,   // anisotropic triangular model: Jzz, Jpm, Jpmpm, Jzpm (YbMgGaO4-type)
     SPIN_MODEL,               // Any spin model from a spin_model/1 file (model_file), in its classical limit
     CUSTOM                    // Never implemented: rejected, use SPIN_MODEL (docs/SPIN_MODEL.md)
 };

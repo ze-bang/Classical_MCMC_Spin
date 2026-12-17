@@ -116,7 +116,7 @@ UnitCell build_bcao_honeycomb(const SpinConfig& config) {
 
 
 // -----------------------------------------------------------------------------
-// NdMgAl11O19: anisotropic (YbMgGaO4-type) exchange on the triangular lattice.
+// Anisotropic (YbMgGaO4-type) exchange on the triangular lattice.
 //
 //   H = sum_<ij> [ Jzz Sz Sz
 //                + Jpm  (S+_i S-_j + S-_i S+_j)

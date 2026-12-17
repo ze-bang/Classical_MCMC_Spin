@@ -525,7 +525,7 @@ public:
 
 
 // Triangular Bravais lattice: ONE site per cell, a1=(1,0), a2=(1/2,sqrt3/2).
-// Used for the NdMgAl11O19 anisotropic model (Jzz, Jpm, Jpmpm, Jzpm).
+// Used for the anisotropic triangular model (Jzz, Jpm, Jpmpm, Jzpm; YbMgGaO4-type).
 class Triangular : public UnitCell {
 public:
     Triangular(size_t spin_dim)
