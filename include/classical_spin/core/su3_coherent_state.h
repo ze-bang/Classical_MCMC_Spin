@@ -275,10 +275,6 @@ inline Matrix3c local_hamiltonian(const Vector8r& h_a, double h_0 = 0.0) {
 // (use [λ^b, λ^a] = 2i f_{bac} λ^c and f_{bac} = −f_{abc}). With the default
 // bracket this is `local_hamiltonian(H_field)`. A positive rescaling does not
 // change eigenvectors, so ground states do not depend on the bracket.
-inline Matrix3c local_hamiltonian_from_field(const Vector8r& H_field, double h_0 = 0.0,
-                                             double bracket = kGellMannBracket) {
-    return local_hamiltonian(0.5 * bracket * H_field, h_0);
-}
 
 // Exact one-step unitary propagator U(Δt) = exp(−i H_loc Δt) for a 3×3
 // Hermitian H_loc, from the eigendecomposition H_loc = V D V^† (Eigen's
@@ -291,15 +287,6 @@ inline Matrix3c propagator_exact(const Matrix3c& H_loc, double dt) {
     const Complex mi_dt(0.0, -dt);
     for (int k = 0; k < 3; ++k) phase(k) = std::exp(mi_dt * es.eigenvalues()(k));
     return V * phase.asDiagonal() * V.adjoint();
-}
-
-// Apply the exact local unitary step in-place, preserving ⟨ψ|ψ⟩ = 1 to
-// floating-point precision (numerical re-normalisation is included as a
-// safety net; should be a no-op modulo round-off).
-inline void unitary_step_explicit(Vector3c& psi, const Matrix3c& H_loc, double dt) {
-    psi = propagator_exact(H_loc, dt) * psi;
-    const double n = psi.norm();
-    if (n > 0.0) psi /= n;
 }
 
 // Implicit-midpoint step of the mean-field Schrödinger equation, Ref. [2]:
@@ -331,14 +318,6 @@ inline int implicit_midpoint_step(Vector3c& psi, H_loc_fn H_loc_of, double dt,
     }
     psi = psi_new;
     return it;
-}
-
-// Former name (the old body was a first-order θ = 1/4 scheme, not the
-// midpoint rule its documentation described).
-template <class H_loc_fn>
-inline void spherical_midpoint_step(Vector3c& psi, H_loc_fn H_loc_of, double dt,
-                                    int max_iters = 50, double tol = 1e-14) {
-    implicit_midpoint_step(psi, H_loc_of, dt, max_iters, tol);
 }
 
 // -----------------------------------------------------------------------------
