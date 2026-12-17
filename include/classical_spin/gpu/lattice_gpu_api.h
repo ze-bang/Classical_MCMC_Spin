@@ -86,17 +86,6 @@ void set_gpu_spins(
 );
 
 /**
- * Get current spin state from GPU
- * 
- * @param handle GPU data handle
- * @param flat_spins Output: flattened spin configuration [lattice_size * spin_dim]
- */
-void get_gpu_spins(
-    GPULatticeDataHandle* handle,
-    std::vector<double>& flat_spins
-);
-
-/**
  * Integrate on the GPU from the uploaded state and record (t, state) on the
  * output grid t_k = T_start + k * save_interval * dt, k = 0 .. n-1, with as
  * many samples as fit into [T_start, T_end] (the TimeGrid::covering grid of
@@ -141,15 +130,6 @@ double compute_energy_gpu(GPULatticeDataHandle* handle);
  * Normalize spins on GPU
  */
 void normalize_spins_gpu(GPULatticeDataHandle* handle, double spin_length);
-
-/**
- * Compute magnetization on GPU (local and staggered)
- */
-void compute_magnetization_gpu(
-    GPULatticeDataHandle* handle,
-    std::vector<double>& mag_local,
-    std::vector<double>& mag_staggered
-);
 
 // ======================= Batched τ-scan API for 2DCS =======================
 

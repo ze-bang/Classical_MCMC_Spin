@@ -640,16 +640,6 @@ void set_gpu_spins(
     handle->has_state = true;
 }
 
-void get_gpu_spins(
-    GPULatticeDataHandle* handle,
-    std::vector<double>& flat_spins
-) {
-    if (!handle || !handle->has_state) return;
-    
-    flat_spins.resize(handle->state.size());
-    thrust::copy(handle->state.begin(), handle->state.end(), flat_spins.begin());
-}
-
 namespace {
 // API misuse is an error, not a silent no-op that leaves the output empty.
 void require_state(const GPULatticeDataHandle* handle, const char* what) {
@@ -697,39 +687,6 @@ void normalize_spins_gpu(GPULatticeDataHandle* handle, double spin_length) {
     
     gpu::normalize_spins_gpu(handle->state, handle->data.lattice_size, 
                              handle->data.spin_dim, spin_length);
-}
-
-void compute_magnetization_gpu(
-    GPULatticeDataHandle* handle,
-    std::vector<double>& mag_local,
-    std::vector<double>& mag_staggered
-) {
-    if (!handle || !handle->has_state) return;
-    
-    size_t spin_dim = handle->data.spin_dim;
-    size_t lattice_size = handle->data.lattice_size;
-    
-    mag_local.resize(spin_dim, 0.0);
-    mag_staggered.resize(spin_dim, 0.0);
-    
-    // Copy state to host for magnetization computation
-    std::vector<double> h_state(handle->state.size());
-    thrust::copy(handle->state.begin(), handle->state.end(), h_state.begin());
-    
-    // Compute magnetizations on CPU (could be optimized with GPU reduction)
-    for (size_t i = 0; i < lattice_size; ++i) {
-        double sign = (i % 2 == 0) ? 1.0 : -1.0;
-        for (size_t d = 0; d < spin_dim; ++d) {
-            mag_local[d] += h_state[i * spin_dim + d];
-            mag_staggered[d] += h_state[i * spin_dim + d] * sign;
-        }
-    }
-    
-    // Normalize
-    for (size_t d = 0; d < spin_dim; ++d) {
-        mag_local[d] /= lattice_size;
-        mag_staggered[d] /= lattice_size;
-    }
 }
 
 /**

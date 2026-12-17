@@ -7,7 +7,7 @@ namespace mixed_gpu {
 // Common device functions and kernels are now in gpu_common_helpers.cu/cuh
 // ======================= Device Helper Functions (Mixed Lattice Specific) =======================
 
-// Note: Common device functions (dot_device, contract_device, multiply_matrix_vector_device,
+// Note: Common device functions (multiply_matrix_vector_device,
 // cross_product_SU2_device, cross_product_SU3_device, init_local_field_device, 
 // add_onsite_contribution_device, add_bilinear_contribution_device, add_drive_field_device,
 // compute_ll_derivative_device) are now provided by lattice_gpu.cuh
@@ -28,27 +28,6 @@ void multiply_mixed_matrix_vector_device(double* result, const double* matrix,
         }
     }
 }
-
-/**
- * Mixed bilinear contraction with transpose for SU(3)-SU(2) coupling
- * result_j = sum_i J_{ij}^T * spin2_i = sum_i J_{ji} * spin2_i
- * J is stored as n_rows x n_cols, so transpose gives n_cols x n_rows
- */
-__device__
-void multiply_mixed_matrix_transpose_vector_device(double* result, const double* matrix, 
-                                                    const double* vector, 
-                                                    size_t n_rows, size_t n_cols) {
-    // matrix is n_rows x n_cols (stored row-major)
-    // result has n_cols components
-    for (size_t j = 0; j < n_cols; ++j) {
-        result[j] = 0.0;
-        for (size_t i = 0; i < n_rows; ++i) {
-            result[j] += matrix[i * n_cols + j] * vector[i];
-        }
-    }
-}
-
-
 
 /**
  * Compute local field for SU(2) site in mixed lattice (unified function)
@@ -669,16 +648,6 @@ void set_gpu_mixed_spins(
     handle->has_state = true;
 }
 
-void get_gpu_mixed_spins(
-    GPUMixedLatticeDataHandle* handle,
-    std::vector<double>& flat_spins
-) {
-    if (!handle || !handle->has_state) return;
-    
-    flat_spins.resize(handle->state.size());
-    thrust::copy(handle->state.begin(), handle->state.end(), flat_spins.begin());
-}
-
 void integrate_mixed_gpu(
     GPUMixedLatticeDataHandle* handle,
     double T_start,
@@ -746,25 +715,6 @@ void normalize_spins_mixed_gpu(
         handle->data.lattice_size_SU2, handle->data.spin_dim_SU2, spin_length_SU2,
         handle->data.lattice_size_SU3, handle->data.spin_dim_SU3, spin_length_SU3
     );
-}
-
-void get_mixed_lattice_dims(
-    GPUMixedLatticeDataHandle* handle,
-    size_t& lattice_size_SU2, size_t& spin_dim_SU2, size_t& N_atoms_SU2,
-    size_t& lattice_size_SU3, size_t& spin_dim_SU3, size_t& N_atoms_SU3
-) {
-    if (!handle) {
-        lattice_size_SU2 = spin_dim_SU2 = N_atoms_SU2 = 0;
-        lattice_size_SU3 = spin_dim_SU3 = N_atoms_SU3 = 0;
-        return;
-    }
-    
-    lattice_size_SU2 = handle->data.lattice_size_SU2;
-    spin_dim_SU2 = handle->data.spin_dim_SU2;
-    N_atoms_SU2 = handle->data.N_atoms_SU2;
-    lattice_size_SU3 = handle->data.lattice_size_SU3;
-    spin_dim_SU3 = handle->data.spin_dim_SU3;
-    N_atoms_SU3 = handle->data.N_atoms_SU3;
 }
 
 } // namespace mixed_gpu

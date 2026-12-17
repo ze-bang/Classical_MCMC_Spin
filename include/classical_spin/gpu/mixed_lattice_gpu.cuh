@@ -393,18 +393,6 @@ struct GPUMixedLatticeData {
 // ======================= Device Function Declarations =======================
 
 /**
- * Dot product of two vectors
- */
-__device__
-double dot_device(const double* a, const double* b, size_t n);
-
-/**
- * Matrix-vector-vector contraction: spin1^T * matrix * spin2
- */
-__device__
-double contract_device(const double* spin1, const double* matrix, const double* spin2, size_t n);
-
-/**
  * Matrix-vector multiplication: result = matrix * vector
  */
 __device__
@@ -429,30 +417,6 @@ __device__
 void multiply_mixed_matrix_vector_device(double* result, const double* matrix, 
                                           const double* vector, 
                                           size_t n_rows, size_t n_cols);
-
-/**
- * Mixed matrix-vector multiplication with transpose: result = matrix^T * vector
- */
-__device__
-void multiply_mixed_matrix_transpose_vector_device(double* result, const double* matrix, 
-                                                    const double* vector, 
-                                                    size_t n_rows, size_t n_cols);
-
-/**
- * Add mixed SU(2)-SU(3) bilinear contribution to local field
- */
-__device__
-void add_mixed_bilinear_contribution_device(double* local_field, const double* J_mixed,
-                                             const double* partner_spin, double* temp,
-                                             size_t spin_dim_out, size_t spin_dim_in);
-
-/**
- * Add mixed SU(3)-SU(2) bilinear contribution (transpose) to local field
- */
-__device__
-void add_mixed_bilinear_transpose_contribution_device(double* local_field, const double* J_mixed,
-                                                       const double* partner_spin, double* temp,
-                                                       size_t spin_dim_rows, size_t spin_dim_cols);
 
 /**
  * Compute local field for SU(2) site in mixed lattice (unified function)

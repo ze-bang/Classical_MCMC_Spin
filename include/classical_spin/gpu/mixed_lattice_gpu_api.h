@@ -123,17 +123,6 @@ void set_gpu_mixed_spins(
 );
 
 /**
- * Get current spin state from GPU
- * 
- * @param handle GPU data handle
- * @param flat_spins Output: flattened spin configuration
- */
-void get_gpu_mixed_spins(
-    GPUMixedLatticeDataHandle* handle,
-    std::vector<double>& flat_spins
-);
-
-/**
  * Integrate on the GPU from the uploaded state and record (t, state) on the
  * output grid t_k = T_start + k * save_interval * dt (the samples that fit
  * into [T_start, T_end]). Methods as gpu::integrate_gpu (lattice_gpu_api.h):
@@ -187,15 +176,6 @@ void normalize_spins_mixed_gpu(
     GPUMixedLatticeDataHandle* handle,
     double spin_length_SU2,
     double spin_length_SU3
-);
-
-/**
- * Get lattice dimensions from handle
- */
-void get_mixed_lattice_dims(
-    GPUMixedLatticeDataHandle* handle,
-    size_t& lattice_size_SU2, size_t& spin_dim_SU2, size_t& N_atoms_SU2,
-    size_t& lattice_size_SU3, size_t& spin_dim_SU3, size_t& N_atoms_SU3
 );
 
 } // namespace mixed_gpu
