@@ -769,6 +769,11 @@ if(BUILD_TESTING)
              COMMAND bash ${CMAKE_SOURCE_DIR}/tests/smoke/run_smoke.sh $<TARGET_FILE:spin_solver>)
     set_tests_properties(smoke_spin_solver PROPERTIES TIMEOUT 900 LABELS smoke
                          ENVIRONMENT "OMP_NUM_THREADS=1")
+    # Every tracked file could be published: no absolute cluster or home paths, no batch accounts.
+    add_test(NAME publishable_tree
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/publishable_tree.sh ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(publishable_tree PROPERTIES TIMEOUT 60 LABELS smoke
+                         PASS_REGULAR_EXPRESSION "publishable_tree: PASS")
     add_test(NAME hdf5_pt_writer_smoke COMMAND test_hdf5_pt)
     set_tests_properties(hdf5_pt_writer_smoke PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}

@@ -247,7 +247,10 @@ independently of the code (label `physics`):
 `tests/smoke/run_smoke.sh <spin_solver>` (CTest `smoke_spin_solver`) runs
 end-to-end configurations of every mode (SA, population annealing, PT, tuned
 PT, MD with four integrators, pump-probe, 2DCS, sweeps, TmFeO3, NCTO), MPI
-driver cases and expected failures. CI (`.github/workflows/ci.yml`) runs the
+driver cases and expected failures. `tests/publishable_tree.sh <source dir>`
+(CTest `publishable_tree`) reads every tracked file and refuses absolute paths
+on cluster filesystems or in home folders and batch-account options: data
+folders are arguments, never paths of one machine. CI (`.github/workflows/ci.yml`) runs the
 whole suite on a portable Release build and the physics tests under
 AddressSanitizer + UndefinedBehaviorSanitizer.
 
