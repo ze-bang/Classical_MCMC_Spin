@@ -125,28 +125,6 @@ double distance(const double* a, const double* b, int n) {
         return max_change;
     }
 
-// ---- MixedLattice::deterministic_sweep_interleaved ----
-    double MixedLattice::deterministic_sweep_interleaved() {
-        double max_change = 0.0;
-        const size_t n_cells = dim1 * dim2 * dim3;
-        for (size_t c = 0; c < n_cells; ++c) {
-            for (size_t a = 0; a < N_atoms_SU2; ++a)
-                max_change = std::max(max_change, deterministic_site_SU2(c * N_atoms_SU2 + a));
-            for (size_t a = 0; a < N_atoms_SU3; ++a)
-                max_change = std::max(max_change, deterministic_site_SU3(c * N_atoms_SU3 + a));
-        }
-        return max_change;
-    }
-
-// ---- MixedLattice::deterministic_sweep_SU3_exact_diag ----
-    double MixedLattice::deterministic_sweep_SU3_exact_diag() {
-        double max_change = 0.0;
-        for (size_t i = 0; i < lattice_size_SU2; ++i) max_change = std::max(max_change, deterministic_site_SU2(i));
-        for (size_t j = 0; j < lattice_size_SU3; ++j)
-            max_change = std::max(max_change, deterministic_site_SU3(j, /*force_cp2=*/true));
-        return max_change;
-    }
-
 // ---- MixedLattice::greedy_quench ----
     void MixedLattice::greedy_quench(double rel_tol, size_t max_sweeps) {
         project_SU3_to_manifold();

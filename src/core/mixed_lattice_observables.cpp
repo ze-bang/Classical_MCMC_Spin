@@ -295,86 +295,6 @@
 #endif
     }
 
-// ---- MixedLattice::save_heat_capacity_hdf5 ----
-    void MixedLattice::save_heat_capacity_hdf5(const string& out_dir,
-                                  const vector<double>& temperatures,
-                                  const vector<double>& heat_capacity,
-                                  const vector<double>& dHeat) const {
-#ifdef HDF5_ENABLED
-        ensure_directory_exists(out_dir);
-        
-        string filename = out_dir + "/parallel_tempering_aggregated.h5";
-        size_t n_temps = temperatures.size();
-        
-        // Create HDF5 file
-        H5::H5File file(filename, H5F_ACC_TRUNC);
-        
-        // Create main data group
-        H5::Group data_group = file.createGroup("/temperature_scan");
-        H5::Group metadata_group = file.createGroup("/metadata");
-        
-        // Write metadata
-        std::time_t now = std::time(nullptr);
-        char time_str[100];
-        std::strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%S", std::localtime(&now));
-        
-        H5::DataSpace scalar_space(H5S_SCALAR);
-        
-        // Number of temperatures
-        H5::Attribute n_temps_attr = metadata_group.createAttribute(
-            "n_temperatures", H5::PredType::NATIVE_HSIZE, scalar_space);
-        n_temps_attr.write(H5::PredType::NATIVE_HSIZE, &n_temps);
-        
-        // Timestamp
-        H5::StrType str_type(H5::PredType::C_S1, strlen(time_str) + 1);
-        H5::Attribute time_attr = metadata_group.createAttribute(
-            "creation_time", str_type, scalar_space);
-        time_attr.write(str_type, time_str);
-        
-        // Version info
-        std::string version = "ClassicalSpin_Cpp v1.0";
-        H5::StrType version_type(H5::PredType::C_S1, version.size() + 1);
-        H5::Attribute version_attr = metadata_group.createAttribute(
-            "code_version", version_type, scalar_space);
-        version_attr.write(version_type, version.c_str());
-        
-        std::string format = "HDF5_MixedPT_Aggregated_v1.0";
-        H5::StrType format_type(H5::PredType::C_S1, format.size() + 1);
-        H5::Attribute format_attr = metadata_group.createAttribute(
-            "file_format", format_type, scalar_space);
-        format_attr.write(format_type, format.c_str());
-        
-        // Write temperature array
-        hsize_t dims[1] = {n_temps};
-        H5::DataSpace dataspace(1, dims);
-        
-        H5::DataSet temp_dataset = data_group.createDataSet(
-            "temperature", H5::PredType::NATIVE_DOUBLE, dataspace);
-        temp_dataset.write(temperatures.data(), H5::PredType::NATIVE_DOUBLE);
-        
-        // Write heat capacity array
-        H5::DataSet heat_dataset = data_group.createDataSet(
-            "specific_heat", H5::PredType::NATIVE_DOUBLE, dataspace);
-        heat_dataset.write(heat_capacity.data(), H5::PredType::NATIVE_DOUBLE);
-        
-        // Write heat capacity error array
-        H5::DataSet dheat_dataset = data_group.createDataSet(
-            "specific_heat_error", H5::PredType::NATIVE_DOUBLE, dataspace);
-        dheat_dataset.write(dHeat.data(), H5::PredType::NATIVE_DOUBLE);
-        
-        // Close everything
-        temp_dataset.close();
-        heat_dataset.close();
-        dheat_dataset.close();
-        data_group.close();
-        metadata_group.close();
-        file.close();
-#else
-        std::cerr << "Warning: HDF5 support not enabled. Cannot save HDF5 output." << std::endl;
-        std::cerr << "Compile with -DHDF5_ENABLED to enable HDF5 output." << std::endl;
-#endif
-    }
-
 // ---- MixedLattice::save_sublattice_magnetization_timeseries ----
     void MixedLattice::save_sublattice_magnetization_timeseries(const string& out_dir,
                                                    const vector<MixedMeasurement>& measurements) const {
@@ -417,47 +337,6 @@
             }
             file.close();
         }
-    }
-
-// ---- MixedLattice::compute_and_save_observables ----
-    void MixedLattice::compute_and_save_observables(const vector<double>& energies,
-                                     const vector<pair<SpinVector, SpinVector>>& magnetizations,
-                                     double T, const string& out_dir) {
-        // Mean energy
-        double E_mean = std::accumulate(energies.begin(), energies.end(), 0.0) / energies.size();
-        
-        // Energy variance
-        // Two-pass variance (E2 - E^2 cancels catastrophically for large N).
-        double var_E = 0.0;
-        for (double E : energies) var_E += (E - E_mean) * (E - E_mean);
-        var_E /= energies.size();
-        
-        // Specific heat (per total site)
-        size_t total_sites = lattice_size_SU2 + lattice_size_SU3;
-        double C_V = var_E / (T * T * total_sites);
-        
-        // Mean magnetizations
-        SpinVector M_mean_SU2 = SpinVector::Zero(spin_dim_SU2);
-        SpinVector M_mean_SU3 = SpinVector::Zero(spin_dim_SU3);
-        for (const auto& M_pair : magnetizations) {
-            M_mean_SU2 += M_pair.first;
-            M_mean_SU3 += M_pair.second;
-        }
-        M_mean_SU2 /= magnetizations.size();
-        M_mean_SU3 /= magnetizations.size();
-        
-        cout << "Observables:" << endl;
-        cout << "  <E>/N = " << E_mean / total_sites << endl;
-        cout << "  C_V = " << C_V << endl;
-        cout << "  |<M_SU2>| = " << M_mean_SU2.norm() << endl;
-        cout << "  |<M_SU3>| = " << M_mean_SU3.norm() << endl;
-        
-        // Save to files
-        ofstream heat_file(out_dir + "/specific_heat.txt", std::ios::app);
-        heat_file << T << " " << C_V << " " << std::sqrt(var_E) / (T * T * total_sites) << endl;
-        heat_file.close();
-        
-        save_observables(out_dir, energies, magnetizations);
     }
 
 // ---- MixedLattice::save_observables ----

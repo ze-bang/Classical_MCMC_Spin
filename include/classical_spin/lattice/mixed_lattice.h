@@ -1642,20 +1642,6 @@ public:
     }
 
     /**
-     * Compute energy density for SU(2) sector (energy per SU2 site)
-     */
-    double energy_density_SU2() const {
-        return total_energy_SU2() / lattice_size_SU2;
-    }
-
-    /**
-     * Compute energy density for SU(3) sector (energy per SU3 site)
-     */
-    double energy_density_SU3() const {
-        return total_energy_SU3() / lattice_size_SU3;
-    }
-
-    /**
      * Compute total energy of the SU(2) sublattice only
      * Includes SU2-SU2 interactions, SU2 field/onsite, half of each mixed
      * bilinear and one third of each mixed-trilinear entry stored at SU(2)
@@ -2341,9 +2327,6 @@ public:
      */
     double deterministic_sweep(size_t num_sweeps = 1);
 
-    /// T = 0 descent visiting the lattice unit cell by unit cell; returns the largest change.
-    double deterministic_sweep_interleaved();
-
     // -------------------------------------------------------------------
     // SU(3) coherent-state utilities (qutrit-only, spin_dim_SU3 == 8).
     //
@@ -2440,14 +2423,6 @@ public:
         }
         return worst;
     }
-
-    /**
-     * T = 0 descent sweep with the SU(3) sites set to the ground state of
-     * their local Hamiltonian H = h.lambda (local exact diagonalisation,
-     * Zhang & Batista) whatever su3_mc_manifold is; SU(2) sites as in
-     * deterministic_sweep. On CP^2 this is deterministic_sweep().
-     */
-    double deterministic_sweep_SU3_exact_diag();
 
     /**
      * Zero-temperature quench to a local minimum: deterministic_sweep()
@@ -2657,26 +2632,10 @@ public:
                                               double swap_acceptance_rate) const;
 
     /**
-     * Save aggregated heat capacity data from all temperatures to HDF5 format
-     * Called by rank 0 to save temperature-dependent thermodynamic data
-     */
-    void save_heat_capacity_hdf5(const string& out_dir,
-                                  const vector<double>& temperatures,
-                                  const vector<double>& heat_capacity,
-                                  const vector<double>& dHeat) const;
-
-    /**
      * Save sublattice magnetization time series to files
      */
     void save_sublattice_magnetization_timeseries(const string& out_dir,
                                                    const vector<MixedMeasurement>& measurements) const;
-
-    /**
-     * Compute and save thermodynamic observables for mixed lattice
-     */
-    void compute_and_save_observables(const vector<double>& energies,
-                                     const vector<pair<SpinVector, SpinVector>>& magnetizations,
-                                     double T, const string& out_dir);
 
     /**
      * Save observables for mixed lattice
@@ -2942,18 +2901,6 @@ public:
     const SpinConfigSU3& mixed_trilinear_reference_SU3() const { return trilinear_reference_SU3_; }
 
     /**
-     * Set uniform equilibrium Bloch vector for all SU(3) sites.
-     * Transforms to local sublattice frame via F^T.
-     * @param eq_global  Single equilibrium vector in global (Bertaut) frame
-     */
-    void set_equilibrium_SU3_uniform(const SpinVector& eq_global) {
-        for (size_t site = 0; site < lattice_size_SU3; ++site) {
-            size_t atom = site % N_atoms_SU3;
-            equilibrium_SU3[site] = sublattice_frames_SU3[atom].transpose() * eq_global;
-        }
-    }
-
-    /**
      * Diagnostic ablation: evaluate the SU(2) drive torque on the equilibrium
      * spin configuration rather than the instantaneous one.
      *
@@ -2982,16 +2929,6 @@ public:
             for (size_t d = 0; d < spin_dim_SU2; ++d)
                 drive_ref_SU2[i * spin_dim_SU2 + d] = spins_SU2[i](d);
     }
-
-    /**
-     * Compute time-dependent drive field for SU(2) site (pre-transformed to local frame)
-     */
-    SpinVector drive_field_SU2_at_time(double t, size_t site_index) const;
-
-    /**
-     * Compute time-dependent drive field for SU(3) site (pre-transformed to local frame)
-     */
-    SpinVector drive_field_SU3_at_time(double t, size_t site_index) const;
 
     /**
      * Drive-field envelope helpers — return the two pulse factors at time
@@ -3226,22 +3163,6 @@ private:
                                               double abs_tol, double rel_tol,
                                               const vector<size_t>& capture_at = {},
                                               vector<ODEState>* captured = nullptr);
-
-    static void compute_sublattice_magnetizations_from_flat(const double* x, size_t offset,
-                                                            size_t lattice_size, size_t spin_dim,
-                                                            double* M_local_arr, double* M_antiferro_arr) {
-        std::fill(M_local_arr, M_local_arr + spin_dim, 0.0);
-        std::fill(M_antiferro_arr, M_antiferro_arr + spin_dim, 0.0);
-        
-        for (size_t i = 0; i < lattice_size; ++i) {
-            double sign = (i % 2 == 0) ? 1.0 : -1.0;
-            size_t idx = offset + i * spin_dim;
-            for (size_t d = 0; d < spin_dim; ++d) {
-                M_local_arr[d] += x[idx + d];
-                M_antiferro_arr[d] += x[idx + d] * sign;
-            }
-        }
-    }
 
     /**
      * Helper: n_sweeps MC steps at temperature T. One step is one
@@ -3654,30 +3575,6 @@ public:
                            const string& out_dir = "", size_t save_interval = 100,
                            const string& method = "dopri5",
                            double abs_tol = -1.0, double rel_tol = -1.0);
-
-    /**
-     * Print lattice information
-     */
-    void print_info() const {
-        cout << "=== Mixed Lattice Information ===" << endl;
-        cout << "Dimensions: " << dim1 << " x " << dim2 << " x " << dim3 << endl;
-        cout << "\nSU(2) Sublattice:" << endl;
-        cout << "  Sites: " << lattice_size_SU2 << endl;
-        cout << "  Spin dimension: " << spin_dim_SU2 << endl;
-        cout << "  Atoms per cell: " << N_atoms_SU2 << endl;
-        cout << "  Max bilinear: " << num_bi_SU2 << endl;
-        cout << "  Max trilinear: " << num_tri_SU2 << endl;
-        cout << "\nSU(3) Sublattice:" << endl;
-        cout << "  Sites: " << lattice_size_SU3 << endl;
-        cout << "  Spin dimension: " << spin_dim_SU3 << endl;
-        cout << "  Atoms per cell: " << N_atoms_SU3 << endl;
-        cout << "  Max bilinear: " << num_bi_SU3 << endl;
-        cout << "  Max trilinear: " << num_tri_SU3 << endl;
-        cout << "\nMixed Interactions:" << endl;
-        cout << "  Bilinear: " << num_bi_SU2_SU3 << endl;
-        cout << "  Trilinear: " << num_tri_SU2_SU3 << endl;
-        cout << "=================================" << endl;
-    }
 
     // ------------------------------------------------------------------
     // Pump-probe (2DCS) spectroscopy.

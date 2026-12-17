@@ -342,24 +342,6 @@ void validate_pulse_shape(double amp, double width, double freq, const char* wha
         tabulated_pulse_sigma = max_extent / classical_spin_pulse_chunking::kPulseWindowSigmas;
     }
 
-// ---- MixedLattice::drive_field_SU2_at_time ----
-    SpinVector MixedLattice::drive_field_SU2_at_time(double t, size_t site_index) const {
-        const size_t atom = site_index % N_atoms_SU2;
-        double factor1, factor2;
-        drive_envelopes_SU2(t, factor1, factor2);
-        return factor1 * field_drive_SU2[0].segment(atom * spin_dim_SU2, spin_dim_SU2) +
-               factor2 * field_drive_SU2[1].segment(atom * spin_dim_SU2, spin_dim_SU2);
-    }
-
-// ---- MixedLattice::drive_field_SU3_at_time ----
-    SpinVector MixedLattice::drive_field_SU3_at_time(double t, size_t site_index) const {
-        const size_t atom = site_index % N_atoms_SU3;
-        double factor1, factor2;
-        drive_envelopes_SU3(t, factor1, factor2);
-        return factor1 * field_drive_SU3[0].segment(atom * spin_dim_SU3, spin_dim_SU3) +
-               factor2 * field_drive_SU3[1].segment(atom * spin_dim_SU3, spin_dim_SU3);
-    }
-
 // =============================================================
 // Equations of motion
 // =============================================================
