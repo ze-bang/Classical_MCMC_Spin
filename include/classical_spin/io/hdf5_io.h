@@ -141,7 +141,7 @@ public:
         write_scalar_attribute(metadata_group_, "save_interval", save_interval);
         write_double_attribute(metadata_group_, "spin_length", spin_length);
         write_string_attribute(metadata_group_, "creation_time", std::string(time_str));
-        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attribute(metadata_group_, "file_format", "HDF5_MD_v1.0");
         
         // Write lattice dimensions array
@@ -416,7 +416,7 @@ public:
         write_double_attribute(meta_global_group_, "T_end", T_end);
         write_scalar_attribute(meta_global_group_, "save_interval", save_interval);
         write_string_attribute(meta_global_group_, "creation_time", std::string(time_str));
-        write_string_attribute(meta_global_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attribute(meta_global_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attribute(meta_global_group_, "file_format", "HDF5_Mixed_MD_v1.0");
         
         // Write lattice dimensions (shared)
@@ -808,7 +808,7 @@ private:
         
         write_string_attr(metadata_group_, "creation_time", std::string(time_str));
         write_string_attr(metadata_group_, "experiment_type", "pump_probe_spectroscopy");
-        write_string_attr(metadata_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attr(metadata_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attr(metadata_group_, "file_format", "HDF5_PumpProbe_v1.0");
         
         // Lattice parameters
@@ -1127,7 +1127,7 @@ private:
         
         write_string_attr(metadata_group_, "creation_time", std::string(time_str));
         write_string_attr(metadata_group_, "experiment_type", "pump_probe_spectroscopy_mixed");
-        write_string_attr(metadata_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attr(metadata_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attr(metadata_group_, "file_format", "HDF5_PumpProbe_Mixed_v1.0");
         
         // Lattice parameters - SU(2)
@@ -1367,7 +1367,7 @@ public:
         write_scalar_attribute(metadata_group_, "save_interval", save_interval);
         write_double_attribute(metadata_group_, "spin_length", spin_length);
         write_string_attribute(metadata_group_, "creation_time", std::string(time_str));
-        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attribute(metadata_group_, "file_format", "HDF5_NCTO_MD_v1.0");
         write_string_attribute(metadata_group_, "lattice_type", "honeycomb_kitaev");
         
@@ -1660,7 +1660,7 @@ public:
         write_double_attribute(metadata_group_, "acceptance_rate", acceptance_rate);
         write_double_attribute(metadata_group_, "swap_acceptance_rate", swap_acceptance_rate);
         write_string_attribute(metadata_group_, "creation_time", std::string(time_str));
-        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attribute(metadata_group_, "file_format", "HDF5_PT_v1.0");
     }
     
@@ -1902,7 +1902,7 @@ public:
         write_double_attribute(metadata_group_, "acceptance_rate", acceptance_rate);
         write_double_attribute(metadata_group_, "swap_acceptance_rate", swap_acceptance_rate);
         write_string_attribute(metadata_group_, "creation_time", std::string(time_str));
-        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v1.0");
+        write_string_attribute(metadata_group_, "code_version", "Classical_MCMC_Spin v2.0.0");
         write_string_attribute(metadata_group_, "file_format", "HDF5_MixedPT_v1.0");
     }
     
