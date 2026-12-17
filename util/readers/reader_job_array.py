@@ -733,8 +733,8 @@ def read_MC(Jpm_start, Jpm_end, nJpm, H_start, H_end, nH, field_dir, dir, filena
     SSSF_collect(S, P, 50, dir + filename + "/SSSF/", field_dir, True)
 
 
-# directory = "/Users/zhengbangzhou/Library/CloudStorage/OneDrive-UniversityofToronto/PhD Stuff/Projects/PSG_Pyrochlore/XYZ_project/magnetostriction"
-directory = "/home/pc_linux/ClassicalSpin_Cpp"
+# Data folder of the commented-out calls below (relative to the working directory).
+directory = "."
 
 def graph_magnetostriction(filename):
 #     g_octupolar = 1e-6*np.array([ 4.70150218,  6.19839193,  8.02090928, -3.06324302 , 0.17932257 ,-1.82062459,
@@ -912,8 +912,8 @@ plt.show()
 # A = np.loadtxt("minoru_111_111_rough_estimate.txt", unpack=True, dtype=np.float128, delimiter=",")[:,:-50]
 # # plt.plot(A[0],A[1])
 # # plt.savefig("minoru_111_111_rough_estimate.pdf")
-# magnetostriction_fit("/home/pc_linux/ClassicalSpin_Cpp/CHO_gaulin_A_octupolar_111", A[0]*2.11*0.0579/0.050, A[1])
-# magnetostriction_fit("/home/pc_linux/ClassicalSpin_Cpp/CHO_gaulin_A_dipolar_111", A[0]*2.11*0.0579/0.050, A[1])
+# magnetostriction_fit(directory+"/CHO_gaulin_A_octupolar_111", A[0]*2.11*0.0579/0.050, A[1])
+# magnetostriction_fit(directory+"/CHO_gaulin_A_dipolar_111", A[0]*2.11*0.0579/0.050, A[1])
 # A = np.loadtxt("TmFeO3_2DCS.txt", dtype=np.complex128)
 # tograph = np.abs(A)
 # tograph = np.log(tograph)

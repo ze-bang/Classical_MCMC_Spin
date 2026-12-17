@@ -1,10 +1,14 @@
 import numpy as np
 import matplotlib.pyplot as plt
 import os
+import sys
 from pathlib import Path
 
-# Base directory
-base_dir = "/scratch/zhouzb79/Potential_Param_Scan"
+# Data folder: the only command-line argument (no built-in default).
+if len(sys.argv) != 2:
+    sys.exit(f"usage: python {sys.argv[0]} DATA_DIR\n"
+             "  DATA_DIR: folder holding the <name>_x and <name>_y run folders; the plots are written there")
+base_dir = sys.argv[1]
 
 # Find all x and y direction pairs
 param_sets = {}

@@ -21,6 +21,8 @@ Tables (each entry a 3x3 matrix M with bond energy S_i^T M S_j for the A->B orie
   A1 k = 0..4 : dJ/dJ, dJ/dK, dJ/dGamma, dJ/dGamma', (S_i x S_j).d_gamma
   A2 k = 0..3 : (S_i x S_j).n uniform ; (S_i x S_j).(n x d_gamma) ; two symmetric completions
 """
+from pathlib import Path
+
 import numpy as np
 np.set_printoptions(precision=6, suppress=True, linewidth=150)
 S3 = np.sqrt(3.0)
@@ -230,7 +232,8 @@ hdr = ["#pragma once",
        "inline const char* const NCTO_ME_A1_NAMES[N_A1] = {" + ", ".join(f'"{n}"' for n in A1names) + "};",
        "inline const char* const NCTO_ME_A2_NAMES[N_A2] = {" + ", ".join(f'"{n}"' for n in A2names) + "};",
        "}  // namespace classical_spin::ncto_me", ""]
-path = "/lustre09/project/6003507/zhouzb79/ClassicalSpin_Cpp/include/classical_spin/lattice/ncto_me_tensors.h"
+# The header in this repository (util/ncto/ -> repository root).
+path = Path(__file__).resolve().parents[2] / "include" / "classical_spin" / "lattice" / "ncto_me_tensors.h"
 open(path, "w").write("\n".join(hdr))
 print("wrote", path)
 for k, nm in enumerate(Enames): print(f"E {k}: {nm}")

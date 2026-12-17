@@ -92,8 +92,11 @@ def extract_parameters(dirname):
         return float(match.group(1)), float(match.group(2))
     return None, None
 
-def scan_directories(root_dir, tolerance=0.02):
-    """Scan the directories and check for ferromagnetic states."""
+def scan_directories(root_dir, methods_file, tolerance=0.02):
+    """Scan the directories and check for ferromagnetic states.
+
+    methods_file: text file of lowest-energy methods, one line "J3 Jzp method energy" per point.
+    """
     fm_points = []
     zz_points = []
     dzz_points = []
@@ -119,7 +122,7 @@ def scan_directories(root_dir, tolerance=0.02):
             if j3 is not None and jzp is not None:
                 # Check if spins.txt exists in this directory
                 # Parse the lowest energy methods from file
-                def parse_lowest_energy_methods(file_path="/home/pc_linux/ClassicalSpin_Cpp/BCAO_sasha_phase/lowest_energy_methods.txt"):
+                def parse_lowest_energy_methods(file_path):
                     methods = {}
                     try:
                         with open(file_path, 'r') as f:
@@ -164,7 +167,7 @@ def scan_directories(root_dir, tolerance=0.02):
                     return closest_key
 
                 # Load the methods dictionary
-                lowest_energy_methods = parse_lowest_energy_methods()
+                lowest_energy_methods = parse_lowest_energy_methods(methods_file)
                 
                 # Find the method for the given J3 and Jzp
                 closest_key = find_closest_key(j3, jzp, lowest_energy_methods)
@@ -283,12 +286,17 @@ def main():
     if not root_dir:
         root_dir = "."
     
+    # Get the file of lowest-energy methods (required: there is no built-in default)
+    methods_file = input("Enter the path of the lowest-energy methods file (lines 'J3 Jzp method energy'): ").strip()
+    if not methods_file:
+        raise SystemExit("a lowest-energy methods file is required")
+
     # Get the tolerance value
     tolerance_str = input("Enter tolerance for FM detection (default 0.02): ").strip()
     tolerance = float(tolerance_str) if tolerance_str else 0.02
     
     print(f"Scanning directories in {root_dir}...")
-    fm_points, zz_points, dzz_points, non_comm_points, non_fm_points = scan_directories(root_dir, tolerance)
+    fm_points, zz_points, dzz_points, non_comm_points, non_fm_points = scan_directories(root_dir, methods_file, tolerance)
     
     print(f"Found {len(fm_points)} ferromagnetic states out of {len(fm_points) + len(non_fm_points)} total.")
     plot_phase_diagram(fm_points, zz_points, dzz_points, non_comm_points, non_fm_points)

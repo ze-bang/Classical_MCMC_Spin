@@ -81,7 +81,7 @@ def scan_and_plot_magnetization(base_dir, field_dir):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Plot pyrochlore magnetization from spin configurations.')
-    parser.add_argument('--base_dir', type=str, default="/home/pc_linux/ClassicalSpin_Cpp", 
+    parser.add_argument('--base_dir', type=str, required=True,
                         help='Base directory to search for spin files')
     parser.add_argument('--mode', type=str, default="ALLDIR",)
     args = parser.parse_args()

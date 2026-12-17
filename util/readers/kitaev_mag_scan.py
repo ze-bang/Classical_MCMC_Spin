@@ -1,12 +1,16 @@
 import os
+import sys
 import numpy as np
 from single_q import SingleQ
 from mpi4py import MPI
 from matplotlib.colors import Normalize
 from single_q_fixed_q import SingleQFixedQ
 
-# Base directory for output
-base_dir = "/home/pc_linux/ClassicalSpin_Cpp/BCAO_mag_field_scan"
+# Output folder: the only command-line argument (no built-in default).
+if len(sys.argv) != 2:
+    sys.exit(f"usage: python {sys.argv[0]} OUT_DIR\n"
+             "  OUT_DIR: folder for the B_field_<direction>_scan results (created if missing)")
+base_dir = sys.argv[1]
 os.makedirs(base_dir, exist_ok=True)
 
 

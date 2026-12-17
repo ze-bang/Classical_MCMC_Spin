@@ -1,12 +1,16 @@
 import os
+import sys
 import numpy as np
 import re
 from single_q import SingleQ
 from luttinger_tisza import luttinger_tisza_method
 from single_q_fixed_q import SingleQFixedQ
 from mpi4py import MPI
-# Base directory containing all subdirectories
-base_dir = "/home/pc_linux/ClassicalSpin_Cpp/BCAO_sasha_phase_zero"
+# Data folder holding the J3_<J3>_Jzp_<Jzp> run folders: the only command-line argument (no built-in default).
+if len(sys.argv) != 2:
+    sys.exit(f"usage: python {sys.argv[0]} DATA_DIR\n"
+             "  DATA_DIR: folder holding the J3_<J3>_Jzp_<Jzp> run folders; the results are written there")
+base_dir = sys.argv[1]
 # Import MPI
 
 # Initialize MPI environment
