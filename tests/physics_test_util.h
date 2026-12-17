@@ -95,13 +95,6 @@ inline double langevin(double x) {
     return 1.0 / std::tanh(x) - 1.0 / x;
 }
 
-// d L / dx = 1/x^2 - 1/sinh^2 x
-inline double langevin_prime(double x) {
-    if (std::abs(x) < 1e-3) return 1.0 / 3.0 - x * x / 15.0;
-    const double s = std::sinh(x);
-    return 1.0 / (x * x) - 1.0 / (s * s);
-}
-
 // --------------------------------------------------------------------------
 // Gauss-Legendre quadrature on [-1, 1] (Newton iteration on P_n).
 // --------------------------------------------------------------------------
