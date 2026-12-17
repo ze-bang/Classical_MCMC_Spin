@@ -9,8 +9,8 @@
  * odeint's t0 + j T_step differ by ~1e-14, so the last interval of a segment
  * is silently skipped. The next segment then restarts from a state one step
  * old, with a delay-dependent lag that leaks into M_NL = M01 - M0 - M1.
- * Drive a segment by its step COUNT (segment_steps() with integrate_n_steps
- * or a fixed-step loop), or integrate the whole window once on the exact
+ * Drive a segment by its step COUNT (llround((t1 - t0) / T_step) steps with
+ * integrate_n_steps or a fixed-step loop), or integrate the whole window once on the exact
  * grid of dynamics/time_grid.h (dense output) as Lattice does now. Lattice
  * no longer uses this helper; it is kept for MixedLattice / PhononLattice.
  *
@@ -172,12 +172,6 @@ inline std::vector<Segment> build_pulse_segments(
         assert(std::abs(k - std::round(k)) <= 1e-6);
     }
     return segments;
-}
-
-/// Number of T_step steps in a segment, by count rather than by comparing
-/// times (see the warning at the top of this file).
-inline std::size_t segment_steps(const Segment& seg, double T_step) {
-    return static_cast<std::size_t>(std::llround((seg.t1 - seg.t0) / T_step));
 }
 
 /// Half-width of each pulse-active region as a multiple of the
