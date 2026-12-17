@@ -1,6 +1,6 @@
 {
  "version": 1,
- "words": "d38dc38b9038",
+ "words": "2d1dba11f40e",
  "counts": {
   "1": {
    "include/classical_spin/lattice/lattice.h": 1,
@@ -18,15 +18,13 @@
    "util/readers_new/reader_pyrochlore.py": 6
   },
   "3": {
-   "include/classical_spin/core/spin_config.h": 3,
-   "include/classical_spin/core/unitcell.h": 1,
-   "include/classical_spin/core/unitcell_builders.h": 1,
+   "include/classical_spin/core/spin_config.h": 2,
    "include/classical_spin/lattice/ncto_me_tensors.h": 1,
    "include/classical_spin/lattice/phonon_config.h": 1,
    "include/classical_spin/lattice/phonon_lattice.h": 4,
    "src/core/phonon_config.cpp": 1,
    "src/core/spin_config.cpp": 1,
-   "src/core/unitcell_builders.cpp": 2,
+   "src/core/unitcell_builders.cpp": 1,
    "util/ncto/export_me_tensors.py": 1,
    "util/readers_new/reader_phonon_lattice.py": 1
   },
@@ -49,7 +47,6 @@
    "util/readers/reader_honeycomb.py": 5
   },
   "9": {
-   "util/readers/kitaev_mag_scan.py": 4,
    "util/readers/plot_mag.py": 4,
    "util/readers/reader_honeycomb.py": 26,
    "util/readers/reader_job_array.py": 34,
