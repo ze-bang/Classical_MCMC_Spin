@@ -361,7 +361,7 @@ UnitCell build_pyrochlore(const SpinConfig& config) {
 
 UnitCell build_pyrochlore_non_kramer(const SpinConfig& config) {
     // Non-Kramers pyrochlore with Jpm, Jzz, Jpmpm exchange
-    // Following legacy/run_scripts/experiments.h: simulated_annealing_pyrochlore_non_kramer
+    // Following legacy/run_scripts/experiments.h at tag pre-prune-2026-12: simulated_annealing_pyrochlore_non_kramer
     const double Jpm = config.get_param("Jpm", 0.0);
     const double Jzz = config.get_param("Jzz", 1.0);
     const double Jpmpm = config.get_param("Jpmpm", 0.0);

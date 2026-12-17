@@ -1,6 +1,6 @@
 # Example Configuration Files
 
-This directory contains example configuration files for the unified simulation framework, organized by physical system. These examples replicate the functionality of the legacy `run_scripts` from `/legacy/run_scripts/`.
+This directory contains example configuration files for the unified simulation framework, organized by physical system.
 
 ## Directory Structure
 
@@ -339,7 +339,6 @@ use_gpu = false
 
 ## References
 
-- Legacy scripts: `/legacy/run_scripts/`
 - Source code: `/src/apps/spin_solver.cpp`
 - Parameter documentation: `SPIN_SOLVER_QUICKREF.md`
 - Build instructions: `CMakeLists.txt`
