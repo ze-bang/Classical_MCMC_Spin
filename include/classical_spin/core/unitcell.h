@@ -163,16 +163,6 @@ public:
     }
     
     // Setters
-    void set_lattice_pos(const Vector3d& pos, size_t index) {
-        if (index >= N_atoms) throw out_of_range("Atom index out of range");
-        lattice_pos[index] = pos;
-    }
-    
-    void set_lattice_vector(const Vector3d& vec, size_t index) {
-        if (index >= 3) throw out_of_range("Lattice vector index must be 0-2");
-        lattice_vectors[index] = vec;
-    }
-    
     void set_field(const SpinVector& f, size_t index) {
         if (index >= N_atoms) throw out_of_range("Atom index out of range");
         if (size_t(f.size()) != N) throw invalid_argument("Field dimension mismatch");
