@@ -6,11 +6,10 @@ This directory contains example configuration files for the unified simulation f
 
 ```
 example_configs/
-├── BCAO/           # Ba₃CoSb₂O₉ honeycomb configurations
 ├── Kitaev/         # Kitaev honeycomb model configurations
 ├── Pyrochlore/     # Pyrochlore lattice configurations
-├── TmFeO3/         # TmFeO3 mixed lattice configurations
-└── param_sweeps/   # N-dimensional parameter sweep examples
+├── param_sweeps/   # N-dimensional parameter sweep examples
+└── spin_model/     # any model from a spin_model/1 file
 ```
 
 ## System Coverage
@@ -23,30 +22,12 @@ example_configs/
 - Any lattice: write the model in the lattice form and expand it with the reference reader `spin_model`
   (`docs/SPIN_MODEL.md`).
 
-### BCAO (Ba₃CoSb₂O₉ Honeycomb Lattice)
-
-The unified simulation covers all BCAO functionality from legacy run_scripts:
-
-| Legacy Script | Example Config | Simulation Mode | Description |
-|---------------|----------------|-----------------|-------------|
-| `molecular_dynamic_BCAO_emily.cpp` | `BCAO/md_emily.param` | `molecular_dynamics` | MD with Emily model parameters |
-| `simulated_annealing_BCAO_emily.cpp` | `BCAO/sa_emily.param` | `simulated_annealing` | SA with Emily model |
-| `parallel_tempering_BCAO_emily.cpp` | `BCAO/pt_emily.param` | `parallel_tempering` | PT with Emily model |
-| `molecular_dynamic_BCAO_songvilay.cpp` | `BCAO/md_songvilay.param` | `molecular_dynamics` | MD with Songvilay model |
-| `molecular_dynamic_BCAO.cpp` | - | Various modes | Generic BCAO simulations |
-
-**Key Features:**
-- Emily model: Uses J1xy, J1z, D, E, F, G parameters with anisotropic g-factors
-- Songvilay model: Kitaev-like parameterization with J1, K, Gamma, Gammap, J2, J3, J4
-- Support for simulated annealing, molecular dynamics, and parallel tempering
-- Anisotropic magnetic field with g-factor tensors
-
 ### Kitaev (Kitaev Honeycomb Model)
 
-| Legacy Script | Example Config | Simulation Mode | Description |
-|---------------|----------------|-----------------|-------------|
-| `molecular_dynamic_kitaev_honeycomb.cpp` | `Kitaev/md_kitaev.param` | `molecular_dynamics` | Standard Kitaev MD |
-| `nonlinearspectroscopy_kitaev_honeycomb` | `Kitaev/2dcs_kitaev.param` | `pump_probe_2dcs` | 2D coherent spectroscopy |
+| Example Config | Simulation Mode | Description |
+|----------------|-----------------|-------------|
+| `Kitaev/md_kitaev.param` | `molecular_dynamics` | Standard Kitaev MD |
+| `Kitaev/2dcs_kitaev.param` | `pump_probe_2dcs` | 2D coherent spectroscopy |
 
 **Key Features:**
 - Pure Kitaev interactions with K, Gamma, Gammap parameters
@@ -56,33 +37,16 @@ The unified simulation covers all BCAO functionality from legacy run_scripts:
 
 ### Pyrochlore
 
-| Legacy Script | Example Config | Simulation Mode | Description |
-|---------------|----------------|-----------------|-------------|
-| `molecular_dynamic_pyrochlore.cpp` | `Pyrochlore/md_pyrochlore.param` | `molecular_dynamics` | Pyrochlore MD |
-| Field scan functionality | `Pyrochlore/field_scan.param` | `simulated_annealing` | Magnetic field scan |
+| Example Config | Simulation Mode | Description |
+|----------------|-----------------|-------------|
+| `Pyrochlore/md_pyrochlore.param` | `molecular_dynamics` | Pyrochlore MD |
+| `Pyrochlore/field_scan.param` | `simulated_annealing` | Magnetic field scan |
 
 **Key Features:**
 - Exchange anisotropy (Jxx, Jyy, Jzz)
 - g-tensor anisotropy (gxx, gyy, gzz, theta)
 - Magnetic field scans with MPI parallelization
 - Multiple field direction options (001, 110, 1-10, 111)
-
-### TmFeO3 (Mixed Fe/Tm Lattice)
-
-| Legacy Script | Example Config | Simulation Mode | Description |
-|---------------|----------------|-----------------|-------------|
-| `molecular_dynamic_TmFeO3.cpp` | `TmFeO3/md_tmfeo3.param` | `molecular_dynamics` | TmFeO3 MD |
-| `TmFeO3_2DCS.cpp` | `TmFeO3/2dcs_tmfeo3.param` | `pump_probe_2dcs` | 2DCS with Fe-Tm coupling |
-| - | `TmFeO3/sa_tmfeo3_chii_scan.param` | `simulated_annealing` | Parameter scanning |
-
-**Key Features:**
-- Mixed SU(2) (Fe) and SU(3) (Tm) spins
-- Fe nearest/next-nearest neighbor exchange (J1ab, J1c, J2ab, J2c)
-- Fe single-ion anisotropy (Ka, Kc)
-- DM interactions (D1, D2)
-- Tm energy level splitting (e1, e2)
-- Fe-Tm bilinear coupling (Kminus_* parameters)
-- CUDA-accelerated 2DCS option
 
 ### Parameter Sweeps (N-Dimensional)
 
@@ -114,14 +78,14 @@ The `param_sweeps/` directory contains examples for systematic parameter space e
 cmake --build build -j$(nproc)
 
 # Run simulation
-./build/spin_solver example_configs/BCAO/md_emily.param
+./build/spin_solver example_configs/Kitaev/md_kitaev.param
 ```
 
 ### 2. Parallel Tempering (MPI)
 
 ```bash
 # Run with N MPI processes (one per temperature replica)
-mpirun -np 48 ./build/spin_solver example_configs/BCAO/pt_emily.param
+mpirun -np 4 ./build/spin_solver example_configs/Pyrochlore/pt_pyrochlore.param
 ```
 
 ### 3. Parameter Sweeps (MPI)
@@ -147,8 +111,8 @@ mpirun -np 20 ./build/spin_solver example_configs/Pyrochlore/field_scan.param
 ### 4. GPU-Accelerated Simulations
 
 ```bash
-# Set use_gpu = true in config file
-./build/spin_solver example_configs/TmFeO3/2dcs_tmfeo3.param
+# Set use_gpu = true in the config file (build with -DENABLE_CUDA=ON)
+./build/spin_solver example_configs/Kitaev/md_kitaev.param
 ```
 
 ## Configuration File Format
@@ -229,38 +193,6 @@ use_gpu = true
   multiple of `md_timestep` and the probe window starts after `md_time_start`
 - `pump_probe_abs_tol`, `pump_probe_rel_tol`: tolerances of the error-controlled integrators
 
-## Mapping Legacy to Unified
-
-### Function Call Equivalence
-
-**Legacy:**
-```cpp
-MD_BCAO_honeycomb(num_trials=5, h=0.0, field_dir={0,1,0}, 
-                  dir="output", J1xy=-7.6, ...);
-```
-
-**Unified Config:**
-```ini
-system = bcao_honeycomb
-simulation_mode = molecular_dynamics
-field_strength = 0.0
-field_direction = 0,1,0
-output_dir = output
-J1xy = -7.6
-```
-
-### Parameter Renaming
-
-Some parameters have been renamed for clarity:
-
-| Legacy | Unified | Notes |
-|--------|---------|-------|
-| `h` | `field_strength` | Magnetic field magnitude |
-| `field_dir` | `field_direction` | Unit vector |
-| `dir` | `output_dir` | Output directory |
-| `num_trials` | Implicit loop | Run config multiple times |
-| Temperature args | `T_start`, `T_end` | More descriptive |
-
 ## Advanced Features
 
 ### Twist Boundary Conditions
@@ -297,7 +229,7 @@ tm_beta_scale = 1.0
 
 ## Validation
 
-These configurations have been verified to produce equivalent behavior to the legacy scripts. Key checks:
+These configurations were checked against the per-material programs they replaced (`legacy/run_scripts`, kept at tag `pre-prune-2026-12`). Key checks:
 
 1. ✅ **Energy Matching**: Ground state energies match within numerical precision
 2. ✅ **Spin Configurations**: Equilibrium spin patterns are identical
@@ -327,7 +259,7 @@ use_gpu = false
 ### File Not Found
 ```bash
 # Use absolute paths
-./build/spin_solver $(pwd)/example_configs/BCAO/md_emily.param
+./build/spin_solver $(pwd)/example_configs/Kitaev/md_kitaev.param
 ```
 
 ## Creating New Configurations
@@ -340,5 +272,4 @@ use_gpu = false
 ## References
 
 - Source code: `/src/apps/spin_solver.cpp`
-- Parameter documentation: `SPIN_SOLVER_QUICKREF.md`
 - Build instructions: `CMakeLists.txt`
