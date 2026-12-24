@@ -204,5 +204,4 @@ util/aux/*tmfeo3*
 util/aux/visualize_TmFe_coupling.py
 util/classical_solvers/bcao_*
 util/classical_solvers/*_BCAO.py
-util/readers/reader_TmFeO3.py
 util/readers_new/reader_TmFeO3*
