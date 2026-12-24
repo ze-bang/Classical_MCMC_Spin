@@ -242,6 +242,7 @@ independently of the code (label `physics`):
 | `test_unitcell_geometry` | every builder's bonds vs geometric neighbour shells, validation |
 | `test_observables`, `test_observables_mpi` | FFT vs direct sums, Bragg peaks, Néel and spiral states, sum rules, dimer coverings, jackknife, MPI reduction |
 | `test_gpu_tableaux` | convergence orders of the GPU Runge–Kutta tables (run on the CPU) |
+| `test_library_api` | the calls of a program outside this repository: energy vs a direct sum over the bonds, heat bath vs the exact mean of a spin in its field, overrelaxation, swapped spins, first random numbers of a seed |
 | `test_config`, `test_config_spin_io` | strict parsing, unknown keys, round trip of every key, every example config, sweep grids, spin-file failure modes and round trips |
 
 `tests/smoke/run_smoke.sh <spin_solver>` (CTest `smoke_spin_solver`) runs

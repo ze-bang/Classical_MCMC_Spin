@@ -651,6 +651,7 @@ set(CLASSICAL_SPIN_PHYSICS_TESTS
     test_gpu_tableaux
     test_spin_model_file
     test_wigner_start
+    test_library_api
 )
 foreach(t IN LISTS CLASSICAL_SPIN_PHYSICS_TESTS)
     add_optimized_executable(${t} tests/${t}.cpp)
