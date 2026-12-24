@@ -1148,8 +1148,8 @@ simulation mode: uneven MPI sweeps of a typed key, PT sweep groups, a TmFeO3
 MD sweep, sweep point == direct run (Lattice and NCTO), loaded configurations
 in every trial (Lattice and TmFeO3), the `run_info.txt` rerun, and clean
 non-zero exits for a misspelt key, an unsupported mode, a missing seed file
-(under MPI) and a non-terminating schedule. Two MPI CTests run `spin_solver`
-directly (`mpi_sweep_uneven`, `mpi_runtime_error_aborts`).
+(under MPI) and a non-terminating schedule. The CTests `mpi_sweep_uneven` and
+`mpi_runtime_error_aborts` ran two of these cases a second time and are gone.
 
 ## GPU and build
 
