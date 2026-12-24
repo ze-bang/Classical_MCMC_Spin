@@ -1,0 +1,61 @@
+# Exceptions to the shared code rules (code-checks). Each has a reason and an end date; an expired or unused one fails.
+
+[[allow]]
+rule = 1
+file = "src/apps/test_mixed_trilinear_regressions.cpp"
+match = "transported_frames"
+reason = "the test's own copy of the frames: calling the builder's function would test nothing"
+until = 2027-12-31
+
+[[allow]]
+rule = 1
+file = "src/core/unitcell_builders.cpp"
+match = "tmfeo3_transport_frames_xyz"
+reason = "the twin is the regression test above"
+until = 2027-12-31
+
+[[allow]]
+rule = 3
+file = "include/classical_spin/*"
+reason = "code for one material that its users still run from here"
+until = 2027-06-30
+
+[[allow]]
+rule = 3
+file = "src/core/*"
+reason = "code for one material that its users still run from here"
+until = 2027-06-30
+
+[[allow]]
+rule = 3
+file = "util/*"
+reason = "code for one material that its users still run from here"
+until = 2027-06-30
+
+[[allow]]
+rule = 4
+file = "src/core/spin_config.cpp"
+match = "legacy"
+reason = "parameter names that saved run files use"
+until = 2027-12-31
+
+[[allow]]
+rule = 4
+file = "src/core/unitcell_builders.cpp"
+match = "legacy"
+reason = "warns about frame flags that saved run files still set"
+until = 2027-12-31
+
+[[allow]]
+rule = 4
+file = "src/apps/test_tmfeo3*legacy_frame_flags.cpp"
+match = "legacy"
+reason = "tests that those old frame flags are ignored with a warning"
+until = 2027-12-31
+
+[[allow]]
+rule = 4
+file = "util/readers_new/*"
+match = "new"
+reason = "scripts outside this repository import the folder by this name"
+until = 2027-06-30

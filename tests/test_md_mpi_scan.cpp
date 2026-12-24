@@ -167,6 +167,7 @@ int main(int argc, char** argv) {
             threw = (rank != 0) || std::string(e.what()).find(needle) != std::string::npos;
             if (rank == 0) std::printf("rank 0 caught: %s\n", e.what());
         } catch (...) {
+            if (rank == 0) std::printf("rank 0 caught something that is not a std::runtime_error\n");
         }
         int all = 0;
         MPI_Allreduce(&threw, &all, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);

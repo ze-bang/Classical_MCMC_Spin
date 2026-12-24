@@ -28,6 +28,8 @@ from mpl_toolkits.mplot3d import Axes3D
 import os
 from matplotlib.colors import PowerNorm, LogNorm
 
+from reader_honeycomb import DSSF, SSSF_q, hhknk, honeycomb_reciprocal_basis
+
 # ============================================================================
 # CONSTANTS AND GLOBAL VARIABLES
 # ============================================================================
@@ -96,75 +98,6 @@ DSSF_K = np.concatenate((P1_2D, P2_2D, P3_2D, P4_2D, P5_2D, P6_2D))
 # HELPER FUNCTIONS - Fourier Transforms
 # ============================================================================
 
-def Spin_t(k, S, P):
-    """Time-dependent spin structure factor.
-    
-    Args:
-        k: Momentum points (n_k, 3)
-        S: Spin configurations (n_time, n_atoms, 3)
-        P: Atomic positions (n_atoms, 3)
-    
-    Returns:
-        S(k,t): (n_time, n_k, 3)
-    """
-    ffact = np.exp(1j * contract('ik,jk->ij', k, P))
-    N = S.shape[1]
-    return contract('tjs, ij->tis', S, ffact) / np.sqrt(N)
-
-def DSSF(w, k, S, P, T, gb=False):
-    """Dynamical Spin Structure Factor.
-    
-    DSSF(ω, k) = |∫ S(k,t) exp(iωt) dt|²
-    
-    Args:
-        w: Frequency array
-        k: Momentum points
-        S: Spin configurations (time, atoms, components)
-        P: Atomic positions
-        T: Time array
-        gb: Use global frame (default: local Kitaev frame)
-    
-    Returns:
-        DSSF(ω, k): (len(w), len(k))
-    """
-    A = Spin_t(k, S, P)
-    ffactt = np.exp(1j * contract('w,t->wt', w, T))
-    Somega = contract('tis, wt->wis', A, ffactt) / np.sqrt(len(T))
-    
-    zq = contract('ar, ir->ia', kitaevLocal, k)
-    k_norm_sq = contract('ik,ik->i', k, k)
-    # Avoid division by zero for k=0
-    k_norm_sq = np.where(k_norm_sq < 1e-10, 1.0, k_norm_sq)
-    proj = (contract('ar,br,i->iab', kitaevLocal, kitaevLocal, np.ones(len(k))) - 
-            contract('ia,ib,i->iab', zq, zq, 1 / k_norm_sq))
-    
-    read = np.real(contract('wia, wib, iab-> wi', Somega, np.conj(Somega), proj))
-    
-    # Avoid log(0) or log(negative)
-    read = np.where(read > 1e-10, read, 1e-10)
-    result = np.log(read)
-    
-    result = np.asarray(result, dtype=np.float64)
-    return result
-
-def SSSF_q(k, S, P, gb=False):
-    """Static Spin Structure Factor at specific k-points.
-    
-    Args:
-        k: Momentum points (n_k, 3)
-        S: Spin configuration (n_atoms, 3)
-        P: Atomic positions (n_atoms, 3)
-        gb: Use global frame
-    
-    Returns:
-        SSSF(k): (n_k, 3, 3) tensor (real part only)
-    """
-    ffact = np.exp(1j * contract('ik,jk->ij', k, P))
-    N = len(S)
-    Sq = contract('js, ij->is', S, ffact) / np.sqrt(N)
-    result = contract('ia, ib->iab', Sq, np.conj(Sq))
-    return np.real(result)
-
 def SSSF2D(S, P, nK, dir, gb=False):
     """Compute 2D Static Spin Structure Factor.
     
@@ -189,31 +122,6 @@ def SSSF2D(S, P, nK, dir, gb=False):
 # ============================================================================
 # HELPER FUNCTIONS - Reciprocal Space Coordinates  
 # ============================================================================
-
-def honeycomb_reciprocal_basis():
-    """Calculate reciprocal lattice vectors for honeycomb lattice."""
-    a1 = np.array([1, 0, 0])
-    a2 = np.array([1/2, np.sqrt(3)/2, 0])
-    a3 = np.array([0, 0, 1])
-    
-    a2_cross_a3 = np.cross(a2, a3)
-    a3_cross_a1 = np.cross(a3, a1)
-    a1_cross_a2 = np.cross(a1, a2)
-    
-    vol = np.dot(a1, np.cross(a2, a3))
-    
-    b1 = 2 * np.pi * a2_cross_a3 / vol
-    b2 = 2 * np.pi * a3_cross_a1 / vol
-    b3 = 2 * np.pi * a1_cross_a2 / vol
-    
-    return np.array([b1, b2, b3])
-
-def hhknk(H, K):
-    """Convert (H, K) to momentum in units of 2π/a."""
-    reciprocal_basis = honeycomb_reciprocal_basis()
-    b1 = reciprocal_basis[0]
-    b2 = reciprocal_basis[1]
-    return np.outer(H, b1) + np.outer(K, b2)
 
 # ============================================================================
 # HELPER FUNCTIONS - Plotting

@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#include <thrust/copy.h>
 
 // ======================= CUDA error checking =======================
 // Host-side helper that turns a silent CUDA failure (bad launch config,
@@ -30,6 +32,16 @@ inline void gpu_check_impl(cudaError_t err, const char* what,
                          __FILE__, __LINE__);                                  \
     } while (0)
 #endif
+
+// ======================= Spin upload =======================
+// Copies the host spins into a lattice handle's device state (Lattice and MixedLattice handles alike).
+template <class Handle>
+inline void upload_spin_state(Handle* handle, const std::vector<double>& flat_spins) {
+    if (!handle) return;
+    handle->state.resize(flat_spins.size());
+    thrust::copy(flat_spins.begin(), flat_spins.end(), handle->state.begin());
+    handle->has_state = true;
+}
 
 // ======================= Double atomicAdd for older architectures =======================
 

@@ -633,11 +633,7 @@ void set_gpu_spins(
     GPULatticeDataHandle* handle,
     const std::vector<double>& flat_spins
 ) {
-    if (!handle) return;
-    
-    handle->state.resize(flat_spins.size());
-    thrust::copy(flat_spins.begin(), flat_spins.end(), handle->state.begin());
-    handle->has_state = true;
+    upload_spin_state(handle, flat_spins);
 }
 
 namespace {

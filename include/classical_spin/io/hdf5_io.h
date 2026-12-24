@@ -12,6 +12,7 @@
 #include <limits>
 #include "classical_spin/core/simple_linear_alg.h"
 #include "classical_spin/dynamics/time_grid.h"
+#include "classical_spin/io/hdf5_close.h"
 
 /**
  * Number of delays of a 2DCS scan tau_start, tau_start + tau_step, ... up to
@@ -309,9 +310,7 @@ public:
             if (file_.getId() > 0) {
                 close();
             }
-        } catch (...) {
-            // Ignore errors in destructor
-        }
+        } catch (...) { hdf5_close_failed("HDF5MDWriter"); }
     }
     
 private:
@@ -503,7 +502,7 @@ public:
             if (file_.getId() > 0) {
                 close();
             }
-        } catch (...) {}
+        } catch (...) { hdf5_close_failed("HDF5MixedMDWriter"); }
     }
     
 private:
@@ -785,7 +784,7 @@ public:
     ~HDF5PumpProbeWriter() {
         try {
             if (file_.getId() > 0) close();
-        } catch (...) {}
+        } catch (...) { hdf5_close_failed("HDF5PumpProbeWriter"); }
     }
     
 private:
@@ -1097,7 +1096,7 @@ public:
     ~HDF5MixedPumpProbeWriter() {
         try {
             if (file_.getId() > 0) close();
-        } catch (...) {}
+        } catch (...) { hdf5_close_failed("HDF5MixedPumpProbeWriter"); }
     }
     
 private:
@@ -1537,7 +1536,7 @@ public:
             if (file_.getId() > 0) {
                 close();
             }
-        } catch (...) {}
+        } catch (...) { hdf5_close_failed("HDF5NCTOMDWriter"); }
     }
     
 private:
@@ -1769,7 +1768,7 @@ public:
             if (file_.getId() > 0) {
                 close();
             }
-        } catch (...) {}
+        } catch (...) { hdf5_close_failed("HDF5PTWriter"); }
     }
     
 private:
@@ -2061,7 +2060,7 @@ public:
             if (file_.getId() > 0) {
                 close();
             }
-        } catch (...) {}
+        } catch (...) { hdf5_close_failed("HDF5MixedPTWriter"); }
     }
     
 private:

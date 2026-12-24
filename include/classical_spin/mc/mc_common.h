@@ -31,6 +31,16 @@ using std::string;
 using std::cout;
 using std::endl;
 
+/// The local update a config's `local_update` names. LocalUpdate is the lattice class's own enum with the members
+/// Metropolis, Gaussian and HeatBath.
+template <class LocalUpdate>
+LocalUpdate local_update_from_name(const string& name) {
+    if (name == "metropolis" || name == "uniform") return LocalUpdate::Metropolis;
+    if (name == "gaussian" || name == "adaptive") return LocalUpdate::Gaussian;
+    if (name == "heat_bath" || name == "heatbath") return LocalUpdate::HeatBath;
+    throw std::invalid_argument("unknown local update '" + name + "' (valid: metropolis, gaussian, heat_bath)");
+}
+
 struct AutocorrelationResult {
     double tau_int = 1.0;
     size_t sampling_interval = 100;

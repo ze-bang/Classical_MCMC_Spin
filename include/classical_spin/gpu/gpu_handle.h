@@ -12,6 +12,7 @@
  * Hamiltonian on first GPU use), a move transfers ownership.
  */
 
+#include <cstdio>
 #include <utility>
 
 namespace classical_spin {
@@ -40,13 +41,14 @@ public:
     Handle* get() const noexcept { return h_; }
     explicit operator bool() const noexcept { return h_ != nullptr; }
 
-    /// Free the current handle (errors while freeing are swallowed: this runs
-    /// in destructors) and take ownership of `h`.
+    /// Free the current handle (errors while freeing only print a warning: this
+    /// runs in destructors) and take ownership of `h`.
     void reset(Handle* h = nullptr) noexcept {
         if (h_ && h_ != h) {
             try {
                 Destroy(h_);
             } catch (...) {
+                std::fprintf(stderr, "Warning: freeing a GPU handle failed\n");
             }
         }
         h_ = h;

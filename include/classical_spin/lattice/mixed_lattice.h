@@ -411,11 +411,7 @@ public:
     size_t parallel_sweep_min_sites = 4096;
 
     static LocalUpdate parse_local_update(const string& name) {
-        if (name == "metropolis" || name == "uniform") return LocalUpdate::Metropolis;
-        if (name == "gaussian" || name == "adaptive") return LocalUpdate::Gaussian;
-        if (name == "heat_bath" || name == "heatbath") return LocalUpdate::HeatBath;
-        throw std::invalid_argument("unknown local update '" + name +
-                                    "' (valid: metropolis, gaussian, heat_bath)");
+        return mc::local_update_from_name<LocalUpdate>(name);
     }
 
     // ------------------------------------------------------------------

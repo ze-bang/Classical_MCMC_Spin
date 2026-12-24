@@ -2273,11 +2273,7 @@ public:
     bool heat_bath_available() const { return spin_dim == 3 || su3_cp2; }
 
     static LocalUpdate parse_local_update(const string& name) {
-        if (name == "metropolis" || name == "uniform") return LocalUpdate::Metropolis;
-        if (name == "gaussian" || name == "adaptive") return LocalUpdate::Gaussian;
-        if (name == "heat_bath" || name == "heatbath") return LocalUpdate::HeatBath;
-        throw std::invalid_argument("unknown local update '" + name +
-                                    "' (valid: metropolis, gaussian, heat_bath)");
+        return mc::local_update_from_name<LocalUpdate>(name);
     }
 
     bool use_parallel_sweeps() const {
