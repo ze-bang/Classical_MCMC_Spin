@@ -34,10 +34,14 @@
 // unstable/chaotic regime where ANY tiny CPU/GPU FP difference is
 // amplified to O(1); that is a property of the method+dt, not a code
 // defect, which is exactly why Section A sweeps dt and watches the trend.
+//
+// Without CUDA or a usable device the GPU path runs on the CPU and there is
+// nothing to compare: the program ends with 77, which CTest reports as skipped.
 // =====================================================================
 
 #include "classical_spin/core/spin_config.h"
 #include "classical_spin/core/unitcell_builders.h"
+#include "classical_spin/gpu/device_select.h"
 #include "classical_spin/lattice/mixed_lattice.h"
 
 #include <Eigen/Dense>
@@ -133,8 +137,12 @@ int main(int argc, char** argv) {
     (void)argc; (void)argv;
     std::cout << "[test_mixed_gpu_cpu_equivalence] SKIPPED "
                  "(built without CUDA_ENABLED).\n";
-    return 0;
+    return 77;
 #else
+    if (!classical_spin::gpu::device_available()) {
+        std::cout << "[test_mixed_gpu_cpu_equivalence] SKIPPED (no usable GPU).\n";
+        return 77;
+    }
     int L = 2;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

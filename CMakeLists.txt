@@ -619,7 +619,7 @@ add_optimized_executable(test_hdf5_pt src/test_hdf5_pt.cpp)
 # on the FULLY COUPLED SU(2)/SU(3) TmFeO3 mixed lattice (Fe<->Tm mixed
 # bilinear chi + mixed trilinear W coupling). Drives a single pulse and
 # compares CPU vs GPU magnetisation trajectories across integration
-# methods (euler/rk2/rk4/ssprk53/dopri5). No-op when built without CUDA.
+# methods (euler/rk2/rk4/ssprk53/dopri5). Skipped (exit code 77) without a GPU.
 add_optimized_executable(test_mixed_gpu_cpu_equivalence src/apps/test_mixed_gpu_cpu_equivalence.cpp)
 
 # MPI driver test of the spin-phonon model (registered below, run with 2 and 3 ranks)
@@ -714,7 +714,7 @@ if(BUILD_TESTING)
     add_test(NAME pulse_chunking_alignment COMMAND test_pulse_chunking_alignment)
     set_tests_properties(pulse_chunking_alignment PROPERTIES TIMEOUT 30)
     add_test(NAME mixed_gpu_cpu_equivalence COMMAND test_mixed_gpu_cpu_equivalence)
-    set_tests_properties(mixed_gpu_cpu_equivalence PROPERTIES TIMEOUT 300)
+    set_tests_properties(mixed_gpu_cpu_equivalence PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     # PhononLattice MPI drivers: tau-parallel 2DCS file == serial file, replica exchange
     # carries the lattice sector; and the spin_solver NCTO 2DCS runner terminates under MPI
     # (it deadlocked: a COMM_WORLD collective was called from rank 0 only).
