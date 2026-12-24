@@ -1,8 +1,8 @@
 # Continuous integration: a portable Release build running the whole CTest
-# suite, and an AddressSanitizer + UndefinedBehaviorSanitizer Debug build
-# running the physics tests. The GPU backend is not built (no CUDA on the
-# hosted runners); tests/test_gpu_tableaux checks its Runge-Kutta tables on
-# the CPU.
+# suite, an AddressSanitizer + UndefinedBehaviorSanitizer Debug build running
+# the physics tests, and a CUDA build that is compiled only (the hosted runners
+# have no GPU to run it on); tests/test_gpu_tableaux checks the GPU backend's
+# Runge-Kutta tables on the CPU.
 name: CI
 
 on:
@@ -63,3 +63,37 @@ jobs:
         run: cmake --build build -j2
       - name: Test (physics label)
         run: ctest --test-dir build --output-on-failure -j2 -L physics
+
+  # The toolkit packages follow what the build links: the CUDA runtime, and Thrust from cuda-cccl.
+  cuda-build:
+    name: CUDA, compile only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the CUDA toolkit (12.6) from NVIDIA's apt repository
+        run: |
+          set -euxo pipefail
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-6 cuda-cudart-dev-12-6 cuda-driver-dev-12-6 cuda-cccl-12-6
+          echo "CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-12.6/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $DEPS
+      # One architecture keeps the build short. Thrust_DIR: on Ubuntu CMake does not search lib64, where
+      # NVIDIA's packages put thrust-config.cmake.
+      - name: Configure
+        run: >-
+          cmake -S . -B build-cuda -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DENABLE_CUDA=ON
+          -DCMAKE_CUDA_ARCHITECTURES=90
+          -DCLASSICAL_SPIN_NATIVE=OFF
+          -DThrust_DIR=/usr/local/cuda-12.6/lib64/cmake/thrust
+      - name: Build (the GPU library and spin_solver; a plain build adds every test program)
+        run: cmake --build build-cuda -j2 --target classical_spin_gpu spin_solver
