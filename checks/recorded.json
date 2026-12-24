@@ -10,7 +10,7 @@
    "src/apps/test_e1_phonon_regressions.cpp": 1608,
    "src/core/mixed_lattice_md.cpp": 1944,
    "src/core/phonon_lattice.cpp": 3970,
-   "util/readers_new/reader_phonon_lattice.py": 2963,
+   "util/readers_new/reader_phonon_lattice.py": 2956,
    "util/readers_new/reader_strain_lattice.py": 2737
   }
  }

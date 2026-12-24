@@ -28,7 +28,7 @@ from mpl_toolkits.mplot3d import Axes3D
 import os
 from matplotlib.colors import PowerNorm, LogNorm
 
-from reader_honeycomb import DSSF, SSSF_q, hhknk, honeycomb_reciprocal_basis
+from reader_honeycomb import DSSF, SSSF_q, _validate_window, hhknk, honeycomb_reciprocal_basis
 
 # ============================================================================
 # CONSTANTS AND GLOBAL VARIABLES
@@ -1385,13 +1385,6 @@ def plot_spin_trajectory_summary(result, output_file=None, order_parameter_func=
         print(f"Saved summary to {output_file}")
     
     return fig
-    """Ensure an omega window is either None or a valid (min, max) tuple."""
-    if window is None:
-        return None
-    if (not isinstance(window, (tuple, list)) or len(window) != 2 or
-            window[0] >= window[1]):
-        raise ValueError(f"{name} must be a tuple (min, max) with min < max")
-    return tuple(window)
 
 def read_2D_nonlinear_phonon(dir, omega_t_window=None, omega_tau_window=None):
     """Read and compute 2D nonlinear spectroscopy for PhononLattice.
