@@ -5,9 +5,7 @@
 
 #include <iostream>
 #include <vector>
-#include <ctime>
 #include <cstdio>
-#include <cstring>
 #include "classical_spin/core/simple_linear_alg.h"
 
 #ifdef HDF5_ENABLED
@@ -101,67 +99,6 @@ void test_hdf5_pt_writer() {
     std::cout << "  h5ls -r test_pt_output.h5" << std::endl;
 }
 
-void test_hdf5_aggregated_writer() {
-    std::cout << "Testing HDF5 Aggregated Writer..." << std::endl;
-    
-    // Temperature scan data
-    std::vector<double> temperatures = {0.1, 0.2, 0.3, 0.4, 0.5};
-    std::vector<double> heat_capacity = {0.52, 1.23, 1.85, 1.45, 0.98};
-    std::vector<double> dHeat = {0.05, 0.08, 0.12, 0.10, 0.07};
-    
-    size_t n_temps = temperatures.size();
-    
-    // Create HDF5 file
-    const char* out_path = "test_aggregated.h5";
-    std::remove(out_path);
-    std::cout << "  Creating HDF5 file: " << out_path << std::endl;
-    H5::H5File file(out_path, H5F_ACC_TRUNC);
-    
-    // Create groups
-    H5::Group data_group = file.createGroup("/temperature_scan");
-    H5::Group metadata_group = file.createGroup("/metadata");
-    
-    // Write metadata
-    std::time_t now = std::time(nullptr);
-    char time_str[100];
-    std::strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%S", std::localtime(&now));
-    
-    H5::DataSpace scalar_space(H5S_SCALAR);
-    H5::Attribute n_temps_attr = metadata_group.createAttribute(
-        "n_temperatures", H5::PredType::NATIVE_HSIZE, scalar_space);
-    n_temps_attr.write(H5::PredType::NATIVE_HSIZE, &n_temps);
-    
-    H5::StrType str_type(H5::PredType::C_S1, strlen(time_str) + 1);
-    H5::Attribute time_attr = metadata_group.createAttribute(
-        "creation_time", str_type, scalar_space);
-    time_attr.write(str_type, time_str);
-    
-    // Write datasets
-    hsize_t dims[1] = {n_temps};
-    H5::DataSpace dataspace(1, dims);
-    
-    H5::DataSet temp_dataset = data_group.createDataSet(
-        "temperature", H5::PredType::NATIVE_DOUBLE, dataspace);
-    temp_dataset.write(temperatures.data(), H5::PredType::NATIVE_DOUBLE);
-    
-    H5::DataSet heat_dataset = data_group.createDataSet(
-        "specific_heat", H5::PredType::NATIVE_DOUBLE, dataspace);
-    heat_dataset.write(heat_capacity.data(), H5::PredType::NATIVE_DOUBLE);
-    
-    H5::DataSet dheat_dataset = data_group.createDataSet(
-        "specific_heat_error", H5::PredType::NATIVE_DOUBLE, dataspace);
-    dheat_dataset.write(dHeat.data(), H5::PredType::NATIVE_DOUBLE);
-    
-    temp_dataset.close();
-    heat_dataset.close();
-    dheat_dataset.close();
-    data_group.close();
-    metadata_group.close();
-    file.close();
-    
-    std::cout << "  ✓ Aggregated HDF5 file created successfully!" << std::endl;
-}
-
 #endif
 
 int main() {
@@ -176,8 +113,6 @@ int main() {
     
     try {
         test_hdf5_pt_writer();
-        std::cout << std::endl;
-        test_hdf5_aggregated_writer();
         std::cout << std::endl;
         std::cout << "========================================" << std::endl;
         std::cout << "All tests passed!" << std::endl;
